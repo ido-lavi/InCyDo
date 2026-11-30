@@ -1,0 +1,1410 @@
+include "getARGV.idp"
+load "msh3"
+load "PETSc"
+load "Curvature"
+
+if (mpisize != 16){
+    cout << " sorry, number of processors !=16 " << endl;
+    exit(1);
+}
+
+verbosity=0;
+string dirin = getARGV("-dirin", "./data/polyhex16/run/"); // input = the run produced by polyhex16_start; override with -dirin
+string dir = getARGV("-dir", dirin); // output dir (default: continue in place); override with -dir
+if(mpirank==0) cout << "Load directory: " << dirin << endl;
+int bsave = getARGV("-bsave", 0);      // to save or not
+real T  = getARGV("-T", 400.);  // max time
+
+string[int] id(16);
+id[0] = "A"; id[1] = "B"; id[2] = "C"; id[3] = "D"; 
+id[4] = "E"; id[5] = "F"; id[6] = "G"; id[7] = "H";
+id[8] = "I"; id[9] = "J"; id[10] = "K"; id[11] = "L"; 
+id[12] = "M"; id[13] = "N"; id[14] = "O"; id[15] = "P"; 
+
+if(bsave==1){
+  if(mpirank==0 && dir != dirin) cout << "Save directory: " << dir << endl;
+  exec("mkdir -p "+dir+"dat"+id[mpirank]+"/"); // create directory if it doesnt exist
+}
+mpiBarrier(mpiCommWorld);             // synchronize
+
+
+string[int] labels(19);
+real r, s1, s, gamma, nu, De, kon, koff, mu0, lmax, l0, penal, dt;
+int nsave;
+ifstream params(dirin+"Params"+id[mpirank]+".txt"); // load params
+  for (int i = 0; i < 14; i++) {
+    params >> labels[i];
+  }
+  params >> r;
+  params >> s1;
+  params >> s;
+  params >> gamma;
+  params >> nu;
+  params >> De;
+  params >> kon;
+  params >> koff;
+  params >> mu0;
+  params >> lmax;
+  params >> l0;
+  params >> penal;
+  params >> dt;
+  params >> nsave;
+// MODIFY IF SPECIFIED IN COMMAND
+s1 = getARGV("-s1"+id[mpirank], getARGV("-s1", s1));
+s = getARGV("-s"+id[mpirank], getARGV("-s", s));
+gamma = getARGV("-gamma"+id[mpirank], getARGV("-gamma", gamma));
+nu = getARGV("-nu"+id[mpirank], getARGV("-nu", nu));
+De = getARGV("-De"+id[mpirank], getARGV("-De", De));
+kon = getARGV("-kon"+id[mpirank], getARGV("-kon", kon));
+koff = getARGV("-koff"+id[mpirank], getARGV("-koff", koff));
+mu0 = getARGV("-mu0"+id[mpirank], getARGV("-mu0", mu0));
+lmax = getARGV("-lmax"+id[mpirank], getARGV("-lmax", lmax)); 
+l0 = getARGV("-l0"+id[mpirank], getARGV("-l0", l0));  
+penal = getARGV("-penal", penal);
+dt = getARGV("-dt", dt);   
+nsave = getARGV("-nsave", nsave); 
+
+// Outline (corners)
+real[int] XX(6), YY(6);
+for (int l=0; l<6; ++l){
+  XX[l] = r*cos(-pi+l*pi/3);
+  YY[l] = r*sin(-pi+l*pi/3);
+}
+// Load meshes
+mesh Th; // bulk hexagon
+Th = readmesh(dirin+"Th.msh");
+Th = change(Th,rmInternalEdges=1);
+meshL ThL1, ThL2, ThL3, ThL4, ThL5, ThL6; // auxiliary lines
+ThL1 = readmeshL(dirin+"ThL1.mesh");
+ThL2 = readmeshL(dirin+"ThL2.mesh");
+ThL3 = readmeshL(dirin+"ThL3.mesh");
+ThL4 = readmeshL(dirin+"ThL4.mesh");
+ThL5 = readmeshL(dirin+"ThL5.mesh");
+ThL6 = readmeshL(dirin+"ThL6.mesh");
+mesh Sh; // square computation domain for kinetic problem
+Sh = readmesh(dirin+"Sh.msh");
+meshL ShLx, ShLy; // auxiliary lines (connecting data from hexagon lines to kinetic problem)
+ShLx = readmeshL(dirin+"ShLx.mesh");
+ShLy = readmeshL(dirin+"ShLy.mesh");
+
+// SPACE DISCRETIZATION - SAME FOR ALL PROCESSES
+// Nf is not stored in Params: recover it from the saved kinetic-square edge mesh
+// (heptahex_start builds ShLx = segment(Nf, ...), so ShLx.nt == Nf).
+int Nf = ShLx.nt;
+real h = r/Nf;
+// lmax read from Params was already snapped to h*nmax by heptahex_start and saved
+// to 6 decimals, so lmax/h is a hair above an integer (e.g. 7.000004). The small
+// tolerance stops ceil() from adding a spurious grid step, while a raw -lmax value
+// given on the command line is still snapped exactly as heptahex_start does.
+int nmax = ceil(lmax/h - 1e-3);
+lmax = h*nmax;
+
+// SAVE PARAMS
+if(bsave==1 && dir != dirin){
+  { ofstream ff (dir+"Params"+id[mpirank]+".txt") ;
+		ff.fixed;
+		ff  << "r s1 s gamma nu De kon koff mu0 lmax l0 penal dt nsave" << endl ;//
+		ff  <<r<<" "<<s1<<" "<<s<<" "<<gamma<<" "<<nu<<" "<<De<<" "<<kon<<" "<<koff<<" "<<mu0<<" "<<lmax<<" "<<l0<<" "
+            <<penal<<" "<<dt<<" "<<nsave<< endl;
+	}
+}
+
+// Save meshes 
+if(mpirank==0 && bsave==1 && dir != dirin){
+      { ofstream ff (dir+"XY.csv") ;
+		    ff.fixed;
+        for (int l=0; l<6; ++l){
+          ff << XX[l] <<"," <<YY[l]<< endl;
+        }
+      }
+      { ofstream ff (dir+"Th.csv") ;
+		    ff.fixed;
+		    for ( int i=0;i< Th . nt ;i ++) {
+		  	  for ( int j =0; j <3; j ++)
+		  		  ff << Th [i][ j ].x<<"," <<Th [i][ j ].y<< endl ;//
+		    }
+      }
+      { ofstream ff (dir+"ThL1.csv") ;
+		    ff.fixed;
+		    for ( int i=0;i< ThL1 . nt ;i ++) {
+		  		ff << ThL1 [i][ 0 ].x<<"," <<ThL1 [i][ 0 ].y<< endl ;//
+		    }
+        ff << ThL1 [ThL1.nt-1][ 1 ].x<<"," <<ThL1 [ThL1.nt-1][ 1 ].y<< endl ;
+      }
+      { ofstream ff (dir+"ThL2.csv") ;
+		    ff.fixed;
+		    for ( int i=0;i< ThL2 . nt ;i ++) {
+		  		ff << ThL2 [i][ 0 ].x<<"," <<ThL2 [i][ 0 ].y<< endl ;//
+		    }
+        ff << ThL2 [ThL2.nt-1][ 1 ].x<<"," <<ThL2 [ThL2.nt-1][ 1 ].y<< endl ;
+      }
+      { ofstream ff (dir+"ThL3.csv") ;
+		    ff.fixed;
+		      for ( int i=0;i< ThL3 . nt ;i ++) {
+		  		  ff << ThL3 [i][ 0 ].x<<"," <<ThL3 [i][ 0 ].y<< endl ;//
+		      }
+          ff << ThL3 [ThL3.nt-1][ 1 ].x<<"," <<ThL3 [ThL3.nt-1][ 1 ].y<< endl ;
+      }
+      { ofstream ff (dir+"ThL4.csv") ;
+		    ff.fixed;
+		    for ( int i=0;i< ThL4 . nt ;i ++) {
+		  		ff << ThL4 [i][ 0 ].x<<"," <<ThL4 [i][ 0 ].y<< endl ;//
+		    }
+        ff << ThL4 [ThL4.nt-1][ 1 ].x<<"," <<ThL4 [ThL4.nt-1][ 1 ].y<< endl ;
+      }
+      { ofstream ff (dir+"ThL5.csv") ;
+		    ff.fixed;
+		    for ( int i=0;i< ThL5 . nt ;i ++) {
+		  		ff << ThL5 [i][ 0 ].x<<"," <<ThL5 [i][ 0 ].y<< endl ;//
+		    }
+        ff << ThL5 [ThL5.nt-1][ 1 ].x<<"," <<ThL5 [ThL5.nt-1][ 1 ].y<< endl ;
+      }
+      { ofstream ff (dir+"ThL6.csv") ;
+		    ff.fixed;
+		      for ( int i=0;i< ThL6 . nt ;i ++) {
+		  		  ff << ThL6 [i][ 0 ].x<<"," <<ThL6 [i][ 0 ].y<< endl ;//
+		      }
+          ff << ThL6 [ThL6.nt-1][ 1 ].x<<"," <<ThL6 [ThL6.nt-1][ 1 ].y<< endl ;
+      }
+      { ofstream ff (dir+"Sh.csv") ;
+		    ff.fixed;
+		    for ( int i=0;i< Sh . nt ;i ++) {
+		  	  for ( int j =0; j <3; j ++)
+		  		  ff << Sh [i][ j ].x<<"," <<Sh [i][ j ].y<< endl ;//
+		    }
+      }
+      { ofstream ff (dir+"ShLx.csv") ;
+		    ff.fixed;
+		      for ( int i=0;i< ShLx . nt ;i ++) {
+		  		  ff << ShLx [i][ 0 ].x<<"," <<ShLx [i][ 0 ].y<< endl ;//
+		      }
+          ff << ShLx [ShLx.nt-1][ 1 ].x<<"," <<ShLx [ShLx.nt-1][ 1 ].y<< endl ;
+      }
+      { ofstream ff (dir+"ShLy.csv") ;
+		    ff.fixed;
+		      for ( int i=0;i< ShLy . nt ;i ++) {
+		  		  ff << ShLy [i][ 0 ].x<<"," <<ShLy [i][ 0 ].y<< endl ;//
+		      }
+          ff << ShLy [ShLy.nt-1][ 1 ].x<<"," <<ShLy [ShLy.nt-1][ 1 ].y<< endl ;
+      }
+      // FOR RELOADING AND CONTINUING
+      savemesh(Th,dir+"Th.msh");
+      savemesh(ThL1,dir+"ThL1.mesh");
+      savemesh(ThL2,dir+"ThL2.mesh");
+      savemesh(ThL3,dir+"ThL3.mesh");
+      savemesh(ThL4,dir+"ThL4.mesh");
+      savemesh(ThL5,dir+"ThL5.mesh");
+      savemesh(ThL6,dir+"ThL6.mesh");
+      savemesh(Sh,dir+"Sh.msh");
+      savemesh(ShLx,dir+"ShLx.mesh");
+      savemesh(ShLy,dir+"ShLy.mesh");
+}
+
+// Tangents
+    real[int] T1(2), T2(2), T3(2), T4(2), T5(2), T6(2);
+    T1 = [cos(pi/3),-sin(pi/3)];
+    T2 = [1.0,0.0];
+    T3 = [cos(pi/3),sin(pi/3)];
+    T4 = -T1;
+    T5 = -T2;
+    T6 = -T3;
+
+// HEXAGON 
+    fespace Vh(Th, P1); // for scalars
+    Vh rhop, rho, absu; 
+    Vh f, ap, fric, visc;                       // test func, activepressure(rho), friction(rho), viscosity(rho)
+    fespace Uh(Th, [P1, P1]);       // for velocities
+    Uh [uxpp, uypp], [uxp, uyp], [ux, uy];
+    Uh [vx, vy], [uxk, uyk];        // test func, ref speed on fixed-point loop
+// HEXAGON FACES
+    fespace ru1(ThL1, [P1, P1]);    
+    ru1 [rho1, u1];                 // for [rho, u] on line 1 (data transferred to kinetic1 problem)
+    ru1 [n1, L1];                   // for [n1, L1] (received from kinetic1 problem)
+    fespace ru2(ThL2, [P1, P1]);    
+    ru2 [rho2, u2];                 // for [rho, u] on line 2 (data transferred to kinetic2 problem)
+    ru2 [n2, L2];                   // for [n2, L2] (received from kinetic2 problem)
+    fespace ru3(ThL3, [P1, P1]);    
+    ru3 [rho3, u3];                 // for [rho, u] on line 3 (data transferred to kinetic3 problem)
+    ru3 [n3, L3];                   // for [n3, L3] (received from kinetic3 problem)
+    fespace ru4(ThL4, [P1, P1]);    
+    ru4 [rho4, u4];                 // for [rho, u] on line 4 (transfer to kinetic1 problem of adjacent top-right cell)
+    ru4 [n4, L4];                   // for [n4, L4] (receive from kinetic1 problem of adjacent top-right cell)
+    fespace ru5(ThL5, [P1, P1]);    
+    ru5 [rho5, u5];                 // for [rho, u] on line 5 (transfer to kinetic2 problem of adjacent top cell)
+    ru5 [n5, L5];                   // for [n5, L5] (receive from kinetic2 problem of adjacent top cell) 
+    fespace ru6(ThL6, [P1, P1]);    
+    ru6 [rho6, u6];                 // for [rho, u] on line 6 (transfer to kinetic3 problem of adjacent top-left cell)
+    ru6 [n6, L6];                   // for [n6, L6] (receive from kinetic3 problem of adjacent top-left cell)
+// SQUARE
+    fespace Kh(Sh, P1);  // for psi
+    Kh psi1p, psi1, psi2p, psi2, psi3p, psi3;
+    Kh nuc, diss, ipsi, lpsi, absxdot;         // nucleation profile, lpsi=(xm-xp)psi
+    Kh phi;               // test func
+    fespace Fh(Sh, [P1,P1]); // for the flux [xdot_Top, xdot_Bottom]
+    Fh [xdotT1,xdotB1], [xdotT2,xdotB2], [xdotT3,xdotB3];
+    Fh [xdotT1p,xdotB1p], [xdotT2p,xdotB2p], [xdotT3p,xdotB3p];
+// SQUARE AXES
+    fespace ruT(ShLx, [P1,P1]);  
+    ruT [rhoT1, uT1], [rhoT2, uT2], [rhoT3, uT3];   // for receiving [rho, u] data
+    ruT [nT1, LT1], [nT2, LT2], [nT3, LT3];         // for sending to Hex lines 1,2,3
+    fespace ruB(ShLy, [P1,P1]);  
+    ruB [rhoB1, uB1], [rhoB2, uB2], [rhoB3, uB3];   // for receiving [rho, u] data from adjacent (bottom) cells      
+    ruB [nB1, LB1], [nB2, LB2], [nB3, LB3];         // for sending to adjecent (bottom) Hex lines 4,5,6
+
+if(bsave==1 && mpirank==0 && dir != dirin){
+    { ofstream ff (dir+"OrderVh.csv") ;
+		ff.fixed;
+		for ( int i=0;i< Th . nt ;i ++) {
+		 	for ( int j =0; j <3; j ++)
+		  		ff << Vh(i, j)<< endl ;//
+		}
+    }
+    { ofstream ff (dir+"OrderKh.csv") ;
+		ff.fixed;
+		for ( int i=0;i< Sh . nt ;i ++) {
+		 	for ( int j =0; j <3; j ++)
+		  		ff << Kh(i, j)<< endl ;//
+		}
+    }
+}
+
+// Ecad nucleation
+nuc = (abs(x-y)<(lmax+0.001*h)?0.5*kon*(exp(-abs(x-y)/l0)-exp(-lmax/l0))/(l0-exp(-lmax/l0)*(l0+lmax)):0.0); // normalized so that integral(nuc dl, -lmax,lmax) = kon
+//plot(nuc,fill=1,value=1,wait=1,dim=3);  // debug
+diss = (abs(x-y)<(lmax+0.001*h)?koff:10000*koff);
+//plot(diss,fill=1,value=1,wait=1);        // debug
+
+// dx integral in kinetic square domain
+func int xint(real[int] &array, real[int] &vec){
+    vec = 0;
+    for (int j=0; j < Nf+1; j++){
+        vec[j] += (h/2)*array[j*(Nf+1)];
+        for (int i=1; i < Nf; i++){
+            vec[j] += h*array[j*(Nf+1)+ i];
+        }
+        vec[j] += (h/2)*array[j*(Nf+1)+ Nf];
+    }
+    return 0;
+}
+func int xint2(real[int] &array1, real[int] &array2, real[int] &vec){
+    vec = 0;
+    for (int j=0; j < Nf+1; j++){
+        vec[2*j] += (h/2)*array1[j*(Nf+1)];             // n
+        vec[2*j+1] += (h/2)*array2[j*(Nf+1)];           // L
+        for (int i=1; i < Nf; i++){
+            vec[2*j] += h*array1[j*(Nf+1)+ i];          // n
+            vec[2*j+1] += h*array2[j*(Nf+1)+ i];        // L
+        }
+        vec[2*j] += (h/2)*array1[j*(Nf+1)+ Nf];         // n
+        vec[2*j+1] += (h/2)*array2[j*(Nf+1)+ Nf];       // L
+    }
+    return 0;
+}
+// dy integral in kinetic square domain
+func int yint(real[int] &array, real[int] &vec){
+    vec = 0;
+    for (int i=0; i < Nf+1; i++){
+        vec[i] += (h/2)*array[i];
+        for (int j=1; j < Nf; j++){
+            vec[i] += h*array[j*(Nf+1)+ i];
+        }
+        vec[i] += (h/2)*array[Nf*(Nf+1)+ i];
+    }
+    return 0;
+}
+func int yint2(real[int] &array1, real[int] &array2, real[int] &vec){
+    vec = 0;
+    for (int i=0; i < Nf+1; i++){
+        vec[2*i] += (h/2)*array1[i];                    // n
+        vec[2*i+1] += (h/2)*array2[i];                  // L
+        for (int j=1; j < Nf; j++){
+            vec[2*i] += h*array1[j*(Nf+1)+ i];          // n
+            vec[2*i+1] += h*array2[j*(Nf+1)+ i];        // L
+        }
+        vec[2*i] += (h/2)*array1[Nf*(Nf+1)+ i];         // n
+        vec[2*i+1] += (h/2)*array2[Nf*(Nf+1)+ i];       // L
+    }
+    return 0;
+}
+
+// LOAD CONDITIONS RHO (16)
+    int ninit;
+    int size;
+    ifstream lastframe(dirin+"last_frame"+id[mpirank]+".txt");
+        lastframe >> ninit;
+    ifstream lastrhop(dirin+"last_rhop"+id[mpirank]+".txt");
+	    lastrhop >> size;
+        for (int i = 0; i < size; i++) {
+            lastrhop >> rhop[][i];
+    }
+    ifstream lastupp(dirin+"last_upp"+id[mpirank]+".txt");
+	    lastupp >> size;
+        for (int i = 0; i < size; i++) {
+            lastupp >> uxpp[][i];
+    }
+// INITIALIZE rho 
+    rho[] = rhop[];
+
+// LOAD CONDITIONS PSI (48)
+    ifstream lastpsi1p(dirin+"last_psip"+id[mpirank]+"1.txt");
+	    lastpsi1p >> size;
+        for (int i = 0; i < size; i++) {
+            lastpsi1p >> psi1p[][i];
+    }
+    ifstream lastpsi2p(dirin+"last_psip"+id[mpirank]+"2.txt");
+	    lastpsi2p >> size;
+        for (int i = 0; i < size; i++) {
+            lastpsi2p >> psi2p[][i];
+    }
+    ifstream lastpsi3p(dirin+"last_psip"+id[mpirank]+"3.txt");
+	    lastpsi3p >> size;
+        for (int i = 0; i < size; i++) {
+            lastpsi3p >> psi3p[][i];
+    }
+// INITIALIZE psi
+    psi1[] = psi1p[]; psi2[] = psi2p[]; psi3[] = psi3p[]; 
+
+// MACROS 
+macro grad(u) [dx(u),dy(u)]		                        // 2d gradient
+macro grad3(u) [dx(u),dy(u),dz(u)]                    // 3d gradient (for line)
+macro Grad(u1, u2) [dx(u1), dy(u1), dx(u2), dy(u2)]   // Grad tensor
+macro GradT(u1, u2) [dx(u1), dx(u2), dy(u1), dy(u2)]  // Grad tensor transpose
+macro Strain(u1, u2) [dx(u1)-dy(u2), dx(u2)+dy(u1), dx(u2)+dy(u1), dy(u2)-dx(u1)] // Strain rate: grad u + (grad u)^T - I (div u)
+macro div(u1, u2) (dx(u1)+dy(u2))                     //  divergence
+
+// STOKES 
+varf stokes([ux,uy],[vx,vy]) = 
+        - int2d(Th)( grad(ap)'*[vx, vy] )                               // active pressure
+        //- int2d(Th)( visc*Strain(ux, uy)'*Grad(vx, vy) )                // viscosity
+        - int2d(Th)( visc*(Grad(ux,uy) + GradT(ux,uy))'*Grad(vx, vy) )  // viscosity (no div u)
+        - int2d(Th)( fric*[ux, uy]'*[vx, vy] )                          // friction 
+        - int1d(Th,1)( L1 * [T1[0], T1[1]]'*[vx, vy] )                 // t1.(sigma.n1) = explicit bc1
+        - int1d(Th,2)( L2 * [T2[0], T2[1]]'*[vx, vy] )                 // t2.(sigma.n2) = explicit bc2   
+        - int1d(Th,3)( L3 * [T3[0], T3[1]]'*[vx, vy] )                 // t3.(sigma.n3) = explicit bc3
+        - int1d(Th,4)( L4 * [T4[0], T4[1]]'*[vx, vy] )                 // t4.(sigma.n4) = explicit bc4 
+        - int1d(Th,5)( L5 * [T5[0], T5[1]]'*[vx, vy] )                 // t5.(sigma.n5) = explicit bc5 
+        - int1d(Th,6)( L6 * [T6[0], T6[1]]'*[vx, vy] )                 // t6.(sigma.n6) = explicit bc6 
+ //     - int1d(Th)( penal * (N'*[ux, uy]) * (N'*[vx, vy]) );     // penalize u.n
+        - int1d(Th,1)( penal * ([T1[1],-T1[0]]'*[ux, uy]) * ([T1[1],-T1[0]]'*[vx, vy]) )
+        - int1d(Th,2)( penal * ([T2[1],-T2[0]]'*[ux, uy]) * ([T2[1],-T2[0]]'*[vx, vy]) )
+        - int1d(Th,3)( penal * ([T3[1],-T3[0]]'*[ux, uy]) * ([T3[1],-T3[0]]'*[vx, vy]) )
+        - int1d(Th,4)( penal * ([T4[1],-T4[0]]'*[ux, uy]) * ([T4[1],-T4[0]]'*[vx, vy]) )
+        - int1d(Th,5)( penal * ([T5[1],-T5[0]]'*[ux, uy]) * ([T5[1],-T5[0]]'*[vx, vy]) )
+        - int1d(Th,6)( penal * ([T6[1],-T6[0]]'*[ux, uy]) * ([T6[1],-T6[0]]'*[vx, vy]) );
+
+// RHO ADVECTION-DIFFUSION
+problem Diffusion(rho,f) = 
+          int2d(Th)( (1.0 + 0.5*dt)*rho*f )                             // turnover 1/2 implicit
+        - int2d(Th)( ((1.0 - 0.5*dt)*rhop + dt*nu)*f )                  // turnover 1/2 explicit + source 
+        + int2d(Th)( 0.5*dt*(grad(rho) - rho*[ux, uy])'*grad(f) )       // diffusion-advection 1/2 implicit  
+        + int2d(Th)( 0.5*dt*(grad(rhop) - rhop*[uxp, uyp])'*grad(f) );  // diffusion-advection 1/2 explicit
+
+// KINETIC ADVECTION-DIFFUSION All LINES
+problem Kinetic1(psi1,phi) = 
+          int2d(Sh)( (1.0 + 0.5*dt*diss)*psi1*phi )                                    // turbover 1/2 implicit 
+        - int2d(Sh)( ((1.0 - 0.5*dt*diss)*psi1p + dt*nuc/*nuc1*/)*phi )                        // turnover 1/2 explicit + source
+        + int2d(Sh)( 0.5*dt*(De*grad(psi1) - psi1*[xdotT1, xdotB1])'*grad(phi) )       // diffusion-advection 1/2 implicit  
+        + int2d(Sh)( 0.5*dt*(De*grad(psi1p) - psi1p*[xdotT1p, xdotB1p])'*grad(phi) );   // diffusion-advection 1/2 explicit
+problem Kinetic2(psi2,phi) = 
+          int2d(Sh)( (1.0 + 0.5*dt*diss)*psi2*phi )                                    // turbover 1/2 implicit 
+        - int2d(Sh)( ((1.0 - 0.5*dt*diss)*psi2p + dt*nuc/*nuc2*/)*phi )                        // turnover 1/2 explicit + source
+        + int2d(Sh)( 0.5*dt*(De*grad(psi2) - psi2*[xdotT2, xdotB2])'*grad(phi) )       // diffusion-advection 1/2 implicit  
+        + int2d(Sh)( 0.5*dt*(De*grad(psi2p) - psi2p*[xdotT2p, xdotB2p])'*grad(phi) );   // diffusion-advection 1/2 explicit                                  // 1/2 explicit 
+problem Kinetic3(psi3,phi) = 
+          int2d(Sh)( (1.0 + 0.5*dt*diss)*psi3*phi )                                    // turbover 1/2 implicit 
+        - int2d(Sh)( ((1.0 - 0.5*dt*diss)*psi3p + dt*nuc/*nuc3*/)*phi )                        // turnover 1/2 explicit + source
+        + int2d(Sh)( 0.5*dt*(De*grad(psi3) - psi3*[xdotT3, xdotB3])'*grad(phi) )       // diffusion-advection 1/2 implicit  
+        + int2d(Sh)( 0.5*dt*(De*grad(psi3p) - psi3p*[xdotT3p, xdotB3p])'*grad(phi) );   // diffusion-advection 1/2 explicit  
+
+
+real residu = 2.0;
+real cfl=0;
+real cflK1=0, cflK2=0, cflK3=0;
+
+// MPI REQUESTS FOR DATA TRANSFERS
+    // to send [nB1, LB1] in A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P receive as L4 in M,N,O,P,B,C,D,A,E,F,G,H,J,K,L,I (for stokes)
+    mpiRequest reqAM, reqBN, reqCO, reqDP, reqEB, reqFC, reqGD, reqHA, reqIE, reqJF, reqKG, reqLH, reqMJ, reqNK, reqOL, reqPI;
+    // to send [nB2, LB2] in A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P receive as L5 in B,C,D,A,F,G,H,E,J,K,L,I,N,O,P,M (for stokes)
+    mpiRequest reqAB, reqBC, reqCD, reqDA, reqEF, reqFG, reqGH, reqHE, reqIJ, reqJK, reqKL, reqLI, reqMN, reqNO, reqOP, reqPM;
+    // to send [nB3, LB3] in A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P receive as L6 in E,F,G,H,J,K,L,I,M,N,O,P,B.C,D,A (for stokes)
+    mpiRequest reqAE, reqBF, reqCG, reqDH, reqEJ, reqFK, reqGL, reqHI, reqIM, reqJN, reqKO, reqLP, reqMB, reqNC, reqOD, reqPA;
+    // to send [rho4, u4] in A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P receive as [rhoB1, uB1] in H,E,F,G,I,J,K,L,P,M,N,O,A,B,C,D (for computing xdotB1 -> Kinetic problem)
+    mpiRequest reqAH, reqBE, reqCF, reqDG, reqEI, reqFJ, reqGK, reqHL, reqIP, reqJM, reqKN, reqLO, reqMA, reqNB, reqOC, reqPD;
+    // to send [rho5, u5] in A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P receive as [rhoB2, uB2] in D,A,B,C,H,E,F,G,L,I,J,K,P,M,N,O (for computing xdotB2 -> Kinetic problem)
+    mpiRequest reqAD, reqBA, reqCB, reqDC, reqEH, reqFE, reqGF, reqHG, reqIL, reqJI, reqKJ, reqLK, reqMP, reqNM, reqON, reqPO;
+    // to send [rho6, u6] in A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P receive as [rhoB3, uB3] in P,M,N,O,A,B,C,D,H,E,F,G,I,J,K,L (for computing xdotB3 -> Kinetic problem)
+    mpiRequest reqAP, reqBM, reqCN, reqDO, reqEA, reqFB, reqGC, reqHD, reqIH, reqJE, reqKF, reqLG, reqMI, reqNJ, reqOK, reqPL;
+
+
+real rhoTot, X1, Y1, X2, Y2, XY;
+
+for (int nframe=ninit;nframe<=(T/dt);nframe+=1){ 
+
+  mpiBarrier(mpiCommWorld);
+  cout << id[mpirank] << " at frame=" << nframe << endl;
+
+  // MOMENTS CURRENT CONFIG.
+    rhoTot = int2d(Th, qforder=2)(rhop);
+    X1 = int2d(Th, qforder=2)(x*rhop);
+    Y1 = int2d(Th, qforder=2)(y*rhop);
+    X2 = int2d(Th, qforder=2)(x*x*rhop);
+    Y2 = int2d(Th, qforder=2)(y*y*rhop);
+    XY = int2d(Th, qforder=2)(x*y*rhop);
+
+  // 1. STOKES CURRENT CONFIG 
+    // Compute current active pressure, friction and viscosity (with rhop)
+        ap = s1*(rhop+1)*(rhop+1) - s*rhop;
+        fric = gamma*(rhop+1);
+        visc = (rhop+1)*(rhop+1);
+    // Compute current ns and Ls (with psi1p, psi2p, psi3p)
+        ipsi = psi1p*real(abs(x-y)<h*nmax -0.1*h); lpsi = (x-y)*ipsi; 
+        xint2(ipsi[], lpsi[], nB1[]);   // [nB1, LB1] = integral [psi1(x,y), (x-y)psi1(x,y)] dx (dxT) integral
+        yint2(ipsi[], lpsi[], nT1[]);   // [nT1, LT1] = integral [psi1(x,y), (x-y)psi1(x,y)] dy (dxB) integral
+        ipsi = psi2p*real(abs(x-y)<h*nmax -0.1*h); lpsi = (x-y)*ipsi; 
+        xint2(ipsi[], lpsi[], nB2[]);   // [nB2, LB2] = integral [psi2(x,y), (x-y)psi2(x,y)] dx (dxT) integral
+        yint2(ipsi[], lpsi[], nT2[]);   // [nT2, LT2] = integral [psi2(x,y), (x-y)psi2(x,y)] dy (dxB) integral
+        ipsi = psi3p*real(abs(x-y)<h*nmax -0.1*h); lpsi = (x-y)*ipsi; 
+        xint2(ipsi[], lpsi[], nB3[]);   // [nB3, LB3] = integral [psi3(x,y), (x-y)psi3(x,y)] dx (dxT) integral
+        yint2(ipsi[], lpsi[], nT3[]);   // [nT3, LT3] = integral [psi3(x,y), (x-y)psi3(x,y)] dy (dxB) integral
+    // Transfer ns,Ls to hexagon faces
+        n1[] = nT1[];   n2[] = nT2[];   n3[] = nT3[];
+        // To get [n4,L4], [n5,L5], [n6,L6] via mpi
+        mpiBarrier(mpiCommWorld);
+        if(mpirank==0){
+            Isend(processor(12, reqAM), nB1[]);
+            Isend(processor(1, reqAB), nB2[]);
+            Isend(processor(4, reqAE), nB3[]);
+            Irecv(processor(7, reqHA), n4[]);
+            Irecv(processor(3, reqDA), n5[]);
+            Irecv(processor(15, reqPA), n6[]);
+            mpiWait(reqAM); mpiWait(reqHA); 
+            mpiWait(reqAB); mpiWait(reqDA);
+            mpiWait(reqAE); mpiWait(reqPA);
+        }
+        if(mpirank==1){ 
+            Isend(processor(13, reqBN), nB1[]);
+            Isend(processor(2, reqBC), nB2[]);
+            Isend(processor(5, reqBF), nB3[]);
+            Irecv(processor(4, reqEB), n4[]);
+            Irecv(processor(0, reqAB), n5[]);
+            Irecv(processor(12, reqMB), n6[]);
+            mpiWait(reqBN); mpiWait(reqEB);
+            mpiWait(reqBC); mpiWait(reqAB);
+            mpiWait(reqBF); mpiWait(reqMB);
+        }
+        if(mpirank==2){ 
+            Isend(processor(14, reqCO), nB1[]);
+            Isend(processor(3, reqCD), nB2[]);
+            Isend(processor(6, reqCG), nB3[]);
+            Irecv(processor(5, reqFC), n4[]);
+            Irecv(processor(1, reqBC), n5[]);
+            Irecv(processor(13, reqNC), n6[]);
+            mpiWait(reqCO); mpiWait(reqFC);
+            mpiWait(reqCD); mpiWait(reqBC);
+            mpiWait(reqCG); mpiWait(reqNC);
+        }
+        if(mpirank==3){ 
+            Isend(processor(15, reqDP), nB1[]);
+            Isend(processor(0, reqDA), nB2[]);
+            Isend(processor(7, reqDH), nB3[]);
+            Irecv(processor(6, reqGD), n4[]);
+            Irecv(processor(2, reqCD), n5[]);
+            Irecv(processor(14, reqOD), n6[]);
+            mpiWait(reqDP); mpiWait(reqGD);
+            mpiWait(reqDA); mpiWait(reqCD);
+            mpiWait(reqDH); mpiWait(reqOD);
+        }
+        if(mpirank==4){ 
+            Isend(processor(1, reqEB), nB1[]);
+            Isend(processor(5, reqEF), nB2[]);
+            Isend(processor(9, reqEJ), nB3[]);
+            Irecv(processor(8, reqIE), n4[]);
+            Irecv(processor(7, reqHE), n5[]);
+            Irecv(processor(0, reqAE), n6[]);
+            mpiWait(reqEB); mpiWait(reqIE);
+            mpiWait(reqEF); mpiWait(reqHE);
+            mpiWait(reqEJ); mpiWait(reqAE);
+        }
+        if(mpirank==5){ 
+            Isend(processor(2, reqFC), nB1[]);
+            Isend(processor(6, reqFG), nB2[]);
+            Isend(processor(10, reqFK), nB3[]);
+            Irecv(processor(9, reqJF), n4[]);
+            Irecv(processor(4, reqEF), n5[]);
+            Irecv(processor(1, reqBF), n6[]);
+            mpiWait(reqFC); mpiWait(reqJF);
+            mpiWait(reqFG); mpiWait(reqEF);
+            mpiWait(reqFK); mpiWait(reqBF);
+        }
+        if(mpirank==6){ 
+            Isend(processor(3, reqGD), nB1[]);
+            Isend(processor(7, reqGH), nB2[]);
+            Isend(processor(11, reqGL), nB3[]);
+            Irecv(processor(10, reqKG), n4[]);
+            Irecv(processor(5, reqFG), n5[]);
+            Irecv(processor(2, reqCG), n6[]);
+            mpiWait(reqGD); mpiWait(reqKG);
+            mpiWait(reqGH); mpiWait(reqFG);
+            mpiWait(reqGL); mpiWait(reqCG);
+        }
+        if(mpirank==7){ 
+            Isend(processor(0, reqHA), nB1[]);
+            Isend(processor(4, reqHE), nB2[]);
+            Isend(processor(8, reqHI), nB3[]);
+            Irecv(processor(11, reqLH), n4[]);
+            Irecv(processor(6, reqGH), n5[]);
+            Irecv(processor(3, reqDH), n6[]);
+            mpiWait(reqHA); mpiWait(reqLH);
+            mpiWait(reqHE); mpiWait(reqGH);
+            mpiWait(reqHI); mpiWait(reqDH);
+        }
+        if(mpirank==8){ 
+            Isend(processor(4, reqIE), nB1[]);
+            Isend(processor(9, reqIJ), nB2[]);
+            Isend(processor(12, reqIM), nB3[]);
+            Irecv(processor(15, reqPI), n4[]);
+            Irecv(processor(11, reqLI), n5[]);
+            Irecv(processor(7, reqHI), n6[]);
+            mpiWait(reqIE); mpiWait(reqPI);
+            mpiWait(reqIJ); mpiWait(reqLI);
+            mpiWait(reqIM); mpiWait(reqHI);
+        }
+        if(mpirank==9){ 
+            Isend(processor(5, reqJF), nB1[]);
+            Isend(processor(10, reqJK), nB2[]);
+            Isend(processor(13, reqJN), nB3[]);
+            Irecv(processor(12, reqMJ), n4[]);
+            Irecv(processor(8, reqIJ), n5[]);
+            Irecv(processor(4, reqEJ), n6[]);
+            mpiWait(reqJF); mpiWait(reqMJ);
+            mpiWait(reqJK); mpiWait(reqIJ);
+            mpiWait(reqJN); mpiWait(reqEJ);
+        }
+        if(mpirank==10){ 
+            Isend(processor(6, reqKG), nB1[]);
+            Isend(processor(11, reqKL), nB2[]);
+            Isend(processor(14, reqKO), nB3[]);
+            Irecv(processor(13, reqNK), n4[]);
+            Irecv(processor(9, reqJK), n5[]);
+            Irecv(processor(5, reqFK), n6[]);
+            mpiWait(reqKG); mpiWait(reqNK);
+            mpiWait(reqKL); mpiWait(reqJK);
+            mpiWait(reqKO); mpiWait(reqFK);
+        }
+        if(mpirank==11){ 
+            Isend(processor(7, reqLH), nB1[]);
+            Isend(processor(8, reqLI), nB2[]);
+            Isend(processor(15, reqLP), nB3[]);
+            Irecv(processor(14, reqOL), n4[]);
+            Irecv(processor(10, reqKL), n5[]);
+            Irecv(processor(6, reqGL), n6[]);
+            mpiWait(reqLH); mpiWait(reqOL);
+            mpiWait(reqLI); mpiWait(reqKL);
+            mpiWait(reqLP); mpiWait(reqGL);
+        }
+        if(mpirank==12){ 
+            Isend(processor(9, reqMJ), nB1[]);
+            Isend(processor(13, reqMN), nB2[]);
+            Isend(processor(1, reqMB), nB3[]);
+            Irecv(processor(0, reqAM), n4[]);
+            Irecv(processor(15, reqPM), n5[]);
+            Irecv(processor(8, reqIM), n6[]);
+            mpiWait(reqMJ); mpiWait(reqAM);
+            mpiWait(reqMN); mpiWait(reqPM);
+            mpiWait(reqMB); mpiWait(reqIM);
+        }
+        if(mpirank==13){ 
+            Isend(processor(10, reqNK), nB1[]);
+            Isend(processor(14, reqNO), nB2[]);
+            Isend(processor(2, reqNC), nB3[]);
+            Irecv(processor(1, reqBN), n4[]);
+            Irecv(processor(12, reqMN), n5[]);
+            Irecv(processor(9, reqJN), n6[]);
+            mpiWait(reqNK); mpiWait(reqBN);
+            mpiWait(reqNO); mpiWait(reqMN);
+            mpiWait(reqNC); mpiWait(reqJN);
+        }
+        if(mpirank==14){ 
+            Isend(processor(11, reqOL), nB1[]);
+            Isend(processor(15, reqOP), nB2[]);
+            Isend(processor(3, reqOD), nB3[]);
+            Irecv(processor(2, reqCO), n4[]);
+            Irecv(processor(13, reqNO), n5[]);
+            Irecv(processor(10, reqKO), n6[]);
+            mpiWait(reqOL); mpiWait(reqCO);
+            mpiWait(reqOP); mpiWait(reqNO);
+            mpiWait(reqOD); mpiWait(reqKO);
+        }
+        if(mpirank==15){ 
+            Isend(processor(8, reqPI), nB1[]);
+            Isend(processor(12, reqPM), nB2[]);
+            Isend(processor(0, reqPA), nB3[]);
+            Irecv(processor(3, reqDP), n4[]);
+            Irecv(processor(14, reqOP), n5[]);
+            Irecv(processor(11, reqLP), n6[]);
+            mpiWait(reqPI); mpiWait(reqDP);
+            mpiWait(reqPM); mpiWait(reqOP);
+            mpiWait(reqPA); mpiWait(reqLP);
+        }
+
+    // Solve Stokes
+        matrix MatStokes = stokes(Uh, Uh);//, tgv = -2);
+        real[int] rhsStokes = stokes(0, Uh);   rhsStokes *= -1;
+        set(MatStokes, solver=sparsesolver);
+        ux[] = MatStokes^-1 * rhsStokes;            // solve for [ux, uy]
+        uxp[] = ux[];                               // register as current flow
+    // Check cfl
+        absu = sqrt(ux*ux+uy*uy);
+        cfl = absu[].max*dt/h;
+        if(cfl > 1.0){
+            cout<<"WARNING: rho cfl>1! in "<< id[mpirank] <<endl;
+        }
+        cout << "cfl=" << cfl << endl;
+
+  // 2. COMPUTE CURRENT ECAD END FLUXES (with up, rhop) 
+    // Get rhop, up.t on hexagon faces 
+        [rho1, u1] = [rhop, [uxp, uyp]'*[T1[0], T1[1]]];   // density and speed on line 1   
+        [rho4, u4] = [rhop, [uxp, uyp]'*[T1[0], T1[1]]];   // line 4, to send A->D, B->C, C->B, D->A
+        [rho2, u2] = [rhop, [uxp, uyp]'*[T2[0], T2[1]]];   // density and speed on line 2   
+        [rho5, u5] = [rhop, [uxp, uyp]'*[T2[0], T2[1]]];   // line 5, to send A->B, B->A, C->D, D->C
+        [rho3, u3] = [rhop, [uxp, uyp]'*[T3[0], T3[1]]];   // density and speed on line 3   
+        [rho6, u6] = [rhop, [uxp, uyp]'*[T3[0], T3[1]]];   // line 6, to send A->C, B->D, C->A, D->B
+    // Transfer data to kinetic mesh
+        rhoT1[] = rho1[];   rhoT2[] = rho2[];   rhoT3[] = rho3[];
+        // To get [rhoB1, uB1], [rhoB2, uB2], [rhoB3, uB3] via mpi
+        mpiBarrier(mpiCommWorld);
+        if(mpirank==0){
+            Isend(processor(7, reqAH), rho4[]);
+            Isend(processor(3, reqAD), rho5[]);
+            Isend(processor(15, reqAP), rho6[]);
+            Irecv(processor(12, reqMA), rhoB1[]);
+            Irecv(processor(1, reqBA), rhoB2[]);
+            Irecv(processor(4, reqEA), rhoB3[]);
+            mpiWait(reqAH); mpiWait(reqMA); 
+            mpiWait(reqAD); mpiWait(reqBA);
+            mpiWait(reqAP); mpiWait(reqEA);
+        }
+        if(mpirank==1){ 
+            Isend(processor(4, reqBE), rho4[]);
+            Isend(processor(0, reqBA), rho5[]);
+            Isend(processor(12, reqBM), rho6[]);
+            Irecv(processor(13, reqNB), rhoB1[]);
+            Irecv(processor(2, reqCB), rhoB2[]);
+            Irecv(processor(5, reqFB), rhoB3[]);
+            mpiWait(reqBE); mpiWait(reqNB); 
+            mpiWait(reqBA); mpiWait(reqCB);
+            mpiWait(reqBM); mpiWait(reqFB);
+        }
+        if(mpirank==2){
+            Isend(processor(5, reqCF), rho4[]);
+            Isend(processor(1, reqCB), rho5[]);
+            Isend(processor(13, reqCN), rho6[]);
+            Irecv(processor(14, reqOC), rhoB1[]);
+            Irecv(processor(3, reqDC), rhoB2[]);
+            Irecv(processor(6, reqGC), rhoB3[]);
+            mpiWait(reqCF); mpiWait(reqOC); 
+            mpiWait(reqCB); mpiWait(reqDC);
+            mpiWait(reqCN); mpiWait(reqGC);
+        }
+        if(mpirank==3){
+            Isend(processor(6, reqDG), rho4[]);
+            Isend(processor(2, reqDC), rho5[]);
+            Isend(processor(14, reqDO), rho6[]);
+            Irecv(processor(15, reqPD), rhoB1[]);
+            Irecv(processor(0, reqAD), rhoB2[]);
+            Irecv(processor(7, reqHD), rhoB3[]);
+            mpiWait(reqDG); mpiWait(reqPD); 
+            mpiWait(reqDC); mpiWait(reqAD);
+            mpiWait(reqDO); mpiWait(reqHD);
+        }
+        if(mpirank==4){
+            Isend(processor(8, reqEI), rho4[]);
+            Isend(processor(7, reqEH), rho5[]);
+            Isend(processor(0, reqEA), rho6[]);
+            Irecv(processor(1, reqBE), rhoB1[]);
+            Irecv(processor(5, reqFE), rhoB2[]);
+            Irecv(processor(9, reqJE), rhoB3[]);
+            mpiWait(reqEI); mpiWait(reqBE); 
+            mpiWait(reqEH); mpiWait(reqFE);
+            mpiWait(reqEA); mpiWait(reqJE);
+        }
+        if(mpirank==5){
+            Isend(processor(9, reqFJ), rho4[]);
+            Isend(processor(4, reqFE), rho5[]);
+            Isend(processor(1, reqFB), rho6[]);
+            Irecv(processor(2, reqCF), rhoB1[]);
+            Irecv(processor(6, reqGF), rhoB2[]);
+            Irecv(processor(10, reqKF), rhoB3[]);
+            mpiWait(reqFJ); mpiWait(reqCF); 
+            mpiWait(reqFE); mpiWait(reqGF);
+            mpiWait(reqFB); mpiWait(reqKF);
+        }
+        if(mpirank==6){
+            Isend(processor(10, reqGK), rho4[]);
+            Isend(processor(5, reqGF), rho5[]);
+            Isend(processor(2, reqGC), rho6[]);
+            Irecv(processor(3, reqDG), rhoB1[]);
+            Irecv(processor(7, reqHG), rhoB2[]);
+            Irecv(processor(11, reqLG), rhoB3[]);
+            mpiWait(reqGK); mpiWait(reqDG); 
+            mpiWait(reqGF); mpiWait(reqHG);
+            mpiWait(reqGC); mpiWait(reqLG);
+        }
+        if(mpirank==7){
+            Isend(processor(11, reqHL), rho4[]);
+            Isend(processor(6, reqHG), rho5[]);
+            Isend(processor(3, reqHD), rho6[]);
+            Irecv(processor(0, reqAH), rhoB1[]);
+            Irecv(processor(4, reqEH), rhoB2[]);
+            Irecv(processor(8, reqIH), rhoB3[]);
+            mpiWait(reqHL); mpiWait(reqAH); 
+            mpiWait(reqHG); mpiWait(reqEH);
+            mpiWait(reqHD); mpiWait(reqIH);
+        }
+        if(mpirank==8){
+            Isend(processor(15, reqIP), rho4[]);
+            Isend(processor(11, reqIL), rho5[]);
+            Isend(processor(7, reqIH), rho6[]);
+            Irecv(processor(4, reqEI), rhoB1[]);
+            Irecv(processor(9, reqJI), rhoB2[]);
+            Irecv(processor(12, reqMI), rhoB3[]);
+            mpiWait(reqIP); mpiWait(reqEI); 
+            mpiWait(reqIL); mpiWait(reqJI);
+            mpiWait(reqIH); mpiWait(reqMI);
+        }
+        if(mpirank==9){
+            Isend(processor(12, reqJM), rho4[]);
+            Isend(processor(8, reqJI), rho5[]);
+            Isend(processor(4, reqJE), rho6[]);
+            Irecv(processor(5, reqFJ), rhoB1[]);
+            Irecv(processor(10, reqKJ), rhoB2[]);
+            Irecv(processor(13, reqNJ), rhoB3[]);
+            mpiWait(reqJM); mpiWait(reqFJ); 
+            mpiWait(reqJI); mpiWait(reqKJ);
+            mpiWait(reqJE); mpiWait(reqNJ);
+        }
+        if(mpirank==10){
+            Isend(processor(13, reqKN), rho4[]);
+            Isend(processor(9, reqKJ), rho5[]);
+            Isend(processor(5, reqKF), rho6[]);
+            Irecv(processor(6, reqGK), rhoB1[]);
+            Irecv(processor(11, reqLK), rhoB2[]);
+            Irecv(processor(14, reqOK), rhoB3[]);
+            mpiWait(reqKN); mpiWait(reqGK); 
+            mpiWait(reqKJ); mpiWait(reqLK);
+            mpiWait(reqKF); mpiWait(reqOK);
+        }
+        if(mpirank==11){
+            Isend(processor(14, reqLO), rho4[]);
+            Isend(processor(10, reqLK), rho5[]);
+            Isend(processor(6, reqLG), rho6[]);
+            Irecv(processor(7, reqHL), rhoB1[]);
+            Irecv(processor(8, reqIL), rhoB2[]);
+            Irecv(processor(15, reqPL), rhoB3[]);
+            mpiWait(reqLO); mpiWait(reqHL); 
+            mpiWait(reqLK); mpiWait(reqIL);
+            mpiWait(reqLG); mpiWait(reqPL);
+        }
+        if(mpirank==12){
+            Isend(processor(0, reqMA), rho4[]);
+            Isend(processor(15, reqMP), rho5[]);
+            Isend(processor(8, reqMI), rho6[]);
+            Irecv(processor(9, reqJM), rhoB1[]);
+            Irecv(processor(13, reqNM), rhoB2[]);
+            Irecv(processor(1, reqBM), rhoB3[]);
+            mpiWait(reqMA); mpiWait(reqJM); 
+            mpiWait(reqMP); mpiWait(reqNM);
+            mpiWait(reqMI); mpiWait(reqBM);
+        }
+        if(mpirank==13){
+            Isend(processor(1, reqNB), rho4[]);
+            Isend(processor(12, reqNM), rho5[]);
+            Isend(processor(9, reqNJ), rho6[]);
+            Irecv(processor(10, reqKN), rhoB1[]);
+            Irecv(processor(14, reqON), rhoB2[]);
+            Irecv(processor(2, reqCN), rhoB3[]);
+            mpiWait(reqNB); mpiWait(reqKN); 
+            mpiWait(reqNM); mpiWait(reqON);
+            mpiWait(reqNJ); mpiWait(reqCN);
+        }
+        if(mpirank==14){
+            Isend(processor(2, reqOC), rho4[]);
+            Isend(processor(13, reqON), rho5[]);
+            Isend(processor(10, reqOK), rho6[]);
+            Irecv(processor(11, reqLO), rhoB1[]);
+            Irecv(processor(15, reqPO), rhoB2[]);
+            Irecv(processor(3, reqDO), rhoB3[]);
+            mpiWait(reqOC); mpiWait(reqLO); 
+            mpiWait(reqON); mpiWait(reqPO);
+            mpiWait(reqOK); mpiWait(reqDO);
+        }
+        if(mpirank==15){
+            Isend(processor(3, reqPD), rho4[]);
+            Isend(processor(14, reqPO), rho5[]);
+            Isend(processor(11, reqPL), rho6[]);
+            Irecv(processor(8, reqIP), rhoB1[]);
+            Irecv(processor(12, reqMP), rhoB2[]);
+            Irecv(processor(0, reqAP), rhoB3[]);
+            mpiWait(reqPD); mpiWait(reqIP); 
+            mpiWait(reqPO); mpiWait(reqMP);
+            mpiWait(reqPL); mpiWait(reqAP);
+        }
+    // Ecad end fluxes
+        [xdotT1p, xdotB1p] = [(abs(x-y)<h*(nmax+0.01)?((y-x)/(mu0*(rhoT1+1)) + uT1):0), 
+                              (abs(y-x)<h*(nmax+0.01)?((x-y)/(mu0*(rhoB1+1)) + uB1):0)];  // for Kinetic 1
+        [xdotT2p, xdotB2p] = [(abs(x-y)<h*(nmax+0.01)?((y-x)/(mu0*(rhoT2+1)) + uT2):0), 
+                              (abs(y-x)<h*(nmax+0.01)?((x-y)/(mu0*(rhoB2+1)) + uB2):0)];  // for Kinetic 2
+        [xdotT3p, xdotB3p] = [(abs(x-y)<h*(nmax+0.01)?((y-x)/(mu0*(rhoT3+1)) + uT3):0), 
+                              (abs(y-x)<h*(nmax+0.01)?((x-y)/(mu0*(rhoB3+1)) + uB3):0)];  // for Kinetic 3
+    // Check cfl
+        absxdot = abs(xdotT1p);
+        cflK1 = absxdot[].max*dt/h;
+        absxdot = abs(xdotB1p);
+        cflK1 = max(cflK1,absxdot[].max*dt/h);
+        if(cflK1 > 1.0){
+            cout<<"WARNING: kinetic cfl>1! in "<<id[mpirank] <<"1"<<endl;
+        }
+        absxdot = abs(xdotT2p);
+        cflK2 = absxdot[].max*dt/h;
+        absxdot = abs(xdotB2p);
+        cflK2 = max(cflK2,absxdot[].max*dt/h);
+        if(cflK2 > 1.0){
+            cout<<"WARNING: kinetic cfl>1! in "<<id[mpirank] <<"2"<<endl;
+        }
+        absxdot = abs(xdotT3p);
+        cflK3 = absxdot[].max*dt/h;
+        absxdot = abs(xdotB3p);
+        cflK3 = max(cflK3,absxdot[].max*dt/h);
+        if(cflK3 > 1.0){
+            cout<<"WARNING: kinetic cfl>1! in "<<id[mpirank] <<"3"<<endl;
+        }
+        cout << "cflK={" << cflK1 <<","<< cflK2 <<","<< cflK3 <<"}"<<endl;
+
+  // 3. EXPORT DATA CURRENT CONFIG
+    if(nframe % nsave == 0 && bsave == 1) {
+        if(dir != dirin || nframe != ninit){
+        { ofstream ff (dir+"dat"+id[mpirank]+"/rho"+id[mpirank]+".txt", append) ;
+		    ff.fixed;
+            ff << "nframe " << nframe << endl;
+		    ff <<  rhop[] << endl; }
+        { ofstream ff (dir+"dat"+id[mpirank]+"/u"+id[mpirank]+".txt", append) ;
+		    ff.fixed;
+            ff << "nframe " << nframe << endl;
+		    ff <<  uxp[] << endl; }
+        { ofstream ff (dir+"dat"+id[mpirank]+"/psi"+id[mpirank]+"1.txt", append) ;
+		    ff.fixed;
+            ff << "nframe " << nframe << endl;
+		    ff <<  psi1p[] << endl; }
+        { ofstream ff (dir+"dat"+id[mpirank]+"/psi"+id[mpirank]+"2.txt", append) ;
+		    ff.fixed;
+            ff << "nframe " << nframe << endl;
+		    ff <<  psi2p[] << endl; }
+        { ofstream ff (dir+"dat"+id[mpirank]+"/psi"+id[mpirank]+"3.txt", append) ;
+		    ff.fixed;
+            ff << "nframe " << nframe << endl;
+		    ff <<  psi3p[] << endl; }
+        { ofstream ff (dir+"dat"+id[mpirank]+"/nL"+id[mpirank]+"1.txt", append) ;
+		    ff.fixed;
+            ff << "nframe " << nframe << endl;
+		    ff <<  n1[] << endl; }
+        { ofstream ff (dir+"dat"+id[mpirank]+"/nL"+id[mpirank]+"2.txt", append) ;
+		    ff.fixed;
+            ff << "nframe " << nframe << endl;
+		    ff <<  n2[] << endl; }
+        { ofstream ff (dir+"dat"+id[mpirank]+"/nL"+id[mpirank]+"3.txt", append) ;
+		    ff.fixed;
+            ff << "nframe " << nframe << endl;
+		    ff <<  n3[] << endl; }
+        { ofstream ff (dir+"dat"+id[mpirank]+"/nL"+id[mpirank]+"4.txt", append) ;
+		    ff.fixed;
+            ff << "nframe " << nframe << endl;
+		    ff <<  n4[] << endl; }
+        { ofstream ff (dir+"dat"+id[mpirank]+"/nL"+id[mpirank]+"5.txt", append) ;
+		    ff.fixed;
+            ff << "nframe " << nframe << endl;
+		    ff <<  n5[] << endl; }
+        { ofstream ff (dir+"dat"+id[mpirank]+"/nL"+id[mpirank]+"6.txt", append) ;
+		    ff.fixed;
+            ff << "nframe " << nframe << endl;
+		    ff <<  n6[] << endl; }
+        { ofstream ff (dir+"dat"+id[mpirank]+"/moments"+id[mpirank]+".txt", append) ;
+		    ff.fixed;
+            ff << "nframe " << nframe << endl;
+		    ff <<  rhoTot << " " << X1 << " " << Y1 << " " << X2 << " " << Y2 << " " << XY << endl; }
+        }
+    } 
+    // For reloading in continue
+    if(bsave==1){
+        { ofstream ff (dir+"last_frame"+id[mpirank]+".txt") ;
+				ff.fixed;
+				ff << nframe<<" " << endl;
+		}
+        { ofstream ff (dir+"last_rhop"+id[mpirank]+".txt") ;
+				ff.fixed;
+				ff << rhop[] << endl;
+		}
+        { ofstream ff (dir+"last_upp"+id[mpirank]+".txt") ;
+				ff.fixed;
+				ff << uxpp[] << endl;
+		}
+        { ofstream ff (dir+"last_psip"+id[mpirank]+"1.txt") ;
+				ff.fixed;
+				ff << psi1p[] << endl;
+		}
+        { ofstream ff (dir+"last_psip"+id[mpirank]+"2.txt") ;
+				ff.fixed;
+				ff << psi2p[] << endl;
+		}
+        { ofstream ff (dir+"last_psip"+id[mpirank]+"3.txt") ;
+				ff.fixed;
+				ff << psi3p[] << endl;
+		}
+    }
+  
+  // 4. PLOT CURRENT CONFIG
+    plot(//rhop,
+        [ux,uy],//L1,L2,L3,L4,L5,L6,
+        psi3p,
+        //LT1,LB1,
+        //psi1p,//[xdotT1,xdotB1],
+             fill=1,wait=0,dim=2,boundary=0,value=1, 
+             cmm="t="+nframe*dt+" cfl="+cfl);
+
+  // 5. EVOLVE DYNAMIC VARIABLES
+  // 5.b 2nd-order accurate midpoint scheme 
+    for(int k=0;k<1;k+=1){   // Fixed-point loop
+      mpiBarrier(mpiCommWorld);
+      cout<< id[mpirank] <<" at iteration "<< k <<endl;
+      uxk[] = ux[];          // Recall current u in loop (for computing residu)
+      // 5.b.1 UPDATE u(t+dt)
+      if(k == 0){   // Adams method 
+        [ux, uy] = [2.0*uxp-uxpp, 2.0*uyp-uypp];  
+      } else {      // STOKES NEW CONFIG (with rho, psi obtained in prev fixed-point iteration)
+        // Compute new active pressure, friction and viscosity (with rho)
+            ap = s1*(rho+1)*(rho+1) - s*rho;
+            fric = gamma*(rho+1);
+            visc = (rho+1)*(rho+1);         
+        // Compute new Ls (with psi1, psi2, psi3)
+            ipsi = psi1*real(abs(x-y)<h*nmax -0.1*h); lpsi = (x-y)*ipsi; 
+            xint2(ipsi[], lpsi[], nB1[]);   // [nB1, LB1] = integral [psi1(x,y), (x-y)psi1(x,y)] dx (dxT) integral
+            yint2(ipsi[], lpsi[], nT1[]);   // [nT1, LT1] = integral [psi1(x,y), (x-y)psi1(x,y)] dy (dxB) integral
+            ipsi = psi2*real(abs(x-y)<h*nmax -0.1*h); lpsi = (x-y)*ipsi; 
+            xint2(ipsi[], lpsi[], nB2[]);   // [nB2, LB2] = integral [psi2(x,y), (x-y)psi2(x,y)] dx (dxT) integral
+            yint2(ipsi[], lpsi[], nT2[]);   // [nT2, LT2] = integral [psi2(x,y), (x-y)psi2(x,y)] dy (dxB) integral
+            ipsi = psi3*real(abs(x-y)<h*nmax -0.1*h); lpsi = (x-y)*ipsi; 
+            xint2(ipsi[], lpsi[], nB3[]);   // [nB3, LB3] = integral [psi3(x,y), (x-y)psi3(x,y)] dx (dxT) integral
+            yint2(ipsi[], lpsi[], nT3[]);   // [nT3, LT3] = integral [psi3(x,y), (x-y)psi3(x,y)] dy (dxB) integral
+        // Transfer ns,Ls to hexagon faces
+            n1[] = nT1[];   n2[] = nT2[];   n3[] = nT3[];
+            // To get [n4,L4], [n5,L5], [n6,L6] via mpi
+            mpiBarrier(mpiCommWorld);
+            if(mpirank==0){
+                Isend(processor(12, reqAM), nB1[]);
+                Isend(processor(1, reqAB), nB2[]);
+                Isend(processor(4, reqAE), nB3[]);
+                Irecv(processor(7, reqHA), n4[]);
+                Irecv(processor(3, reqDA), n5[]);
+                Irecv(processor(15, reqPA), n6[]);
+                mpiWait(reqAM); mpiWait(reqHA); 
+                mpiWait(reqAB); mpiWait(reqDA);
+                mpiWait(reqAE); mpiWait(reqPA);
+            }
+            if(mpirank==1){ 
+                Isend(processor(13, reqBN), nB1[]);
+                Isend(processor(2, reqBC), nB2[]);
+                Isend(processor(5, reqBF), nB3[]);
+                Irecv(processor(4, reqEB), n4[]);
+                Irecv(processor(0, reqAB), n5[]);
+                Irecv(processor(12, reqMB), n6[]);
+                mpiWait(reqBN); mpiWait(reqEB);
+                mpiWait(reqBC); mpiWait(reqAB);
+                mpiWait(reqBF); mpiWait(reqMB);
+            }
+            if(mpirank==2){ 
+                Isend(processor(14, reqCO), nB1[]);
+                Isend(processor(3, reqCD), nB2[]);
+                Isend(processor(6, reqCG), nB3[]);
+                Irecv(processor(5, reqFC), n4[]);
+                Irecv(processor(1, reqBC), n5[]);
+                Irecv(processor(13, reqNC), n6[]);
+                mpiWait(reqCO); mpiWait(reqFC);
+                mpiWait(reqCD); mpiWait(reqBC);
+                mpiWait(reqCG); mpiWait(reqNC);
+            }
+            if(mpirank==3){ 
+                Isend(processor(15, reqDP), nB1[]);
+                Isend(processor(0, reqDA), nB2[]);
+                Isend(processor(7, reqDH), nB3[]);
+                Irecv(processor(6, reqGD), n4[]);
+                Irecv(processor(2, reqCD), n5[]);
+                Irecv(processor(14, reqOD), n6[]);
+                mpiWait(reqDP); mpiWait(reqGD);
+                mpiWait(reqDA); mpiWait(reqCD);
+                mpiWait(reqDH); mpiWait(reqOD);
+            }
+            if(mpirank==4){ 
+                Isend(processor(1, reqEB), nB1[]);
+                Isend(processor(5, reqEF), nB2[]);
+                Isend(processor(9, reqEJ), nB3[]);
+                Irecv(processor(8, reqIE), n4[]);
+                Irecv(processor(7, reqHE), n5[]);
+                Irecv(processor(0, reqAE), n6[]);
+                mpiWait(reqEB); mpiWait(reqIE);
+                mpiWait(reqEF); mpiWait(reqHE);
+                mpiWait(reqEJ); mpiWait(reqAE);
+            }
+            if(mpirank==5){ 
+                Isend(processor(2, reqFC), nB1[]);
+                Isend(processor(6, reqFG), nB2[]);
+                Isend(processor(10, reqFK), nB3[]);
+                Irecv(processor(9, reqJF), n4[]);
+                Irecv(processor(4, reqEF), n5[]);
+                Irecv(processor(1, reqBF), n6[]);
+                mpiWait(reqFC); mpiWait(reqJF);
+                mpiWait(reqFG); mpiWait(reqEF);
+                mpiWait(reqFK); mpiWait(reqBF);
+            }
+            if(mpirank==6){ 
+                Isend(processor(3, reqGD), nB1[]);
+                Isend(processor(7, reqGH), nB2[]);
+                Isend(processor(11, reqGL), nB3[]);
+                Irecv(processor(10, reqKG), n4[]);
+                Irecv(processor(5, reqFG), n5[]);
+                Irecv(processor(2, reqCG), n6[]);
+                mpiWait(reqGD); mpiWait(reqKG);
+                mpiWait(reqGH); mpiWait(reqFG);
+                mpiWait(reqGL); mpiWait(reqCG);
+            }
+            if(mpirank==7){ 
+                Isend(processor(0, reqHA), nB1[]);
+                Isend(processor(4, reqHE), nB2[]);
+                Isend(processor(8, reqHI), nB3[]);
+                Irecv(processor(11, reqLH), n4[]);
+                Irecv(processor(6, reqGH), n5[]);
+                Irecv(processor(3, reqDH), n6[]);
+                mpiWait(reqHA); mpiWait(reqLH);
+                mpiWait(reqHE); mpiWait(reqGH);
+                mpiWait(reqHI); mpiWait(reqDH);
+            }
+            if(mpirank==8){ 
+                Isend(processor(4, reqIE), nB1[]);
+                Isend(processor(9, reqIJ), nB2[]);
+                Isend(processor(12, reqIM), nB3[]);
+                Irecv(processor(15, reqPI), n4[]);
+                Irecv(processor(11, reqLI), n5[]);
+                Irecv(processor(7, reqHI), n6[]);
+                mpiWait(reqIE); mpiWait(reqPI);
+                mpiWait(reqIJ); mpiWait(reqLI);
+                mpiWait(reqIM); mpiWait(reqHI);
+            }
+            if(mpirank==9){ 
+                Isend(processor(5, reqJF), nB1[]);
+                Isend(processor(10, reqJK), nB2[]);
+                Isend(processor(13, reqJN), nB3[]);
+                Irecv(processor(12, reqMJ), n4[]);
+                Irecv(processor(8, reqIJ), n5[]);
+                Irecv(processor(4, reqEJ), n6[]);
+                mpiWait(reqJF); mpiWait(reqMJ);
+                mpiWait(reqJK); mpiWait(reqIJ);
+                mpiWait(reqJN); mpiWait(reqEJ);
+            }
+            if(mpirank==10){ 
+                Isend(processor(6, reqKG), nB1[]);
+                Isend(processor(11, reqKL), nB2[]);
+                Isend(processor(14, reqKO), nB3[]);
+                Irecv(processor(13, reqNK), n4[]);
+                Irecv(processor(9, reqJK), n5[]);
+                Irecv(processor(5, reqFK), n6[]);
+                mpiWait(reqKG); mpiWait(reqNK);
+                mpiWait(reqKL); mpiWait(reqJK);
+                mpiWait(reqKO); mpiWait(reqFK);
+            }
+            if(mpirank==11){ 
+                Isend(processor(7, reqLH), nB1[]);
+                Isend(processor(8, reqLI), nB2[]);
+                Isend(processor(15, reqLP), nB3[]);
+                Irecv(processor(14, reqOL), n4[]);
+                Irecv(processor(10, reqKL), n5[]);
+                Irecv(processor(6, reqGL), n6[]);
+                mpiWait(reqLH); mpiWait(reqOL);
+                mpiWait(reqLI); mpiWait(reqKL);
+                mpiWait(reqLP); mpiWait(reqGL);
+            }
+            if(mpirank==12){ 
+                Isend(processor(9, reqMJ), nB1[]);
+                Isend(processor(13, reqMN), nB2[]);
+                Isend(processor(1, reqMB), nB3[]);
+                Irecv(processor(0, reqAM), n4[]);
+                Irecv(processor(15, reqPM), n5[]);
+                Irecv(processor(8, reqIM), n6[]);
+                mpiWait(reqMJ); mpiWait(reqAM);
+                mpiWait(reqMN); mpiWait(reqPM);
+                mpiWait(reqMB); mpiWait(reqIM);
+            }
+            if(mpirank==13){ 
+                Isend(processor(10, reqNK), nB1[]);
+                Isend(processor(14, reqNO), nB2[]);
+                Isend(processor(2, reqNC), nB3[]);
+                Irecv(processor(1, reqBN), n4[]);
+                Irecv(processor(12, reqMN), n5[]);
+                Irecv(processor(9, reqJN), n6[]);
+                mpiWait(reqNK); mpiWait(reqBN);
+                mpiWait(reqNO); mpiWait(reqMN);
+                mpiWait(reqNC); mpiWait(reqJN);
+            }
+            if(mpirank==14){ 
+                Isend(processor(11, reqOL), nB1[]);
+                Isend(processor(15, reqOP), nB2[]);
+                Isend(processor(3, reqOD), nB3[]);
+                Irecv(processor(2, reqCO), n4[]);
+                Irecv(processor(13, reqNO), n5[]);
+                Irecv(processor(10, reqKO), n6[]);
+                mpiWait(reqOL); mpiWait(reqCO);
+                mpiWait(reqOP); mpiWait(reqNO);
+                mpiWait(reqOD); mpiWait(reqKO);
+            }
+            if(mpirank==15){ 
+                Isend(processor(8, reqPI), nB1[]);
+                Isend(processor(12, reqPM), nB2[]);
+                Isend(processor(0, reqPA), nB3[]);
+                Irecv(processor(3, reqDP), n4[]);
+                Irecv(processor(14, reqOP), n5[]);
+                Irecv(processor(11, reqLP), n6[]);
+                mpiWait(reqPI); mpiWait(reqDP);
+                mpiWait(reqPM); mpiWait(reqOP);
+                mpiWait(reqPA); mpiWait(reqLP);
+            }
+
+        // Solve Stokes
+            matrix MatStokes = stokes(Uh, Uh);//, tgv = -2);
+            real[int] rhsStokes = stokes(0, Uh);   rhsStokes *= -1;
+            set(MatStokes, solver=sparsesolver);
+            ux[] = MatStokes^-1 * rhsStokes;            // solve for [ux, uy]
+      }      
+      // 5.b.2 COMPUTE RESIDU ON u
+        residu = int2d(Th)(([ux,uy]-[uxk, uyk])'*([ux,uy]-[uxk, uyk]));
+        cout << "u"<< id[mpirank] << " residu=" << residu << endl;
+
+      // 5.b.3 SOLVE RHO (with new u)
+        Diffusion;
+
+      // 5.b.4 COMPUTE NEW ECAD END FLUXES (with updated u, updated rho)
+        // Get rho, u.t on hexagon faces 
+            [rho1, u1] = [rho, [ux, uy]'*[T1[0], T1[1]]];   // density and speed on line 1   
+            [rho4, u4] = [rho, [ux, uy]'*[T1[0], T1[1]]];   // line 4, to send A->D, B->C, C->B, D->A
+            [rho2, u2] = [rho, [ux, uy]'*[T2[0], T2[1]]];   // density and speed on line 2   
+            [rho5, u5] = [rho, [ux, uy]'*[T2[0], T2[1]]];   // line 5, to send A->B, B->A, C->D, D->C
+            [rho3, u3] = [rho, [ux, uy]'*[T3[0], T3[1]]];   // density and speed on line 3   
+            [rho6, u6] = [rho, [ux, uy]'*[T3[0], T3[1]]];   // line 6, to send A->C, B->D, C->A, D->B
+      
+        // Transfer data to kinetic mesh
+            rhoT1[] = rho1[];   rhoT2[] = rho2[];   rhoT3[] = rho3[];
+            // To get [rhoB1, uB1], [rhoB2, uB2], [rhoB3, uB3] via mpi
+            mpiBarrier(mpiCommWorld);
+            if(mpirank==0){
+                Isend(processor(7, reqAH), rho4[]);
+                Isend(processor(3, reqAD), rho5[]);
+                Isend(processor(15, reqAP), rho6[]);
+                Irecv(processor(12, reqMA), rhoB1[]);
+                Irecv(processor(1, reqBA), rhoB2[]);
+                Irecv(processor(4, reqEA), rhoB3[]);
+                mpiWait(reqAH); mpiWait(reqMA); 
+                mpiWait(reqAD); mpiWait(reqBA);
+                mpiWait(reqAP); mpiWait(reqEA);
+            }
+            if(mpirank==1){ 
+                Isend(processor(4, reqBE), rho4[]);
+                Isend(processor(0, reqBA), rho5[]);
+                Isend(processor(12, reqBM), rho6[]);
+                Irecv(processor(13, reqNB), rhoB1[]);
+                Irecv(processor(2, reqCB), rhoB2[]);
+                Irecv(processor(5, reqFB), rhoB3[]);
+                mpiWait(reqBE); mpiWait(reqNB); 
+                mpiWait(reqBA); mpiWait(reqCB);
+                mpiWait(reqBM); mpiWait(reqFB);
+            }
+            if(mpirank==2){
+                Isend(processor(5, reqCF), rho4[]);
+                Isend(processor(1, reqCB), rho5[]);
+                Isend(processor(13, reqCN), rho6[]);
+                Irecv(processor(14, reqOC), rhoB1[]);
+                Irecv(processor(3, reqDC), rhoB2[]);
+                Irecv(processor(6, reqGC), rhoB3[]);
+                mpiWait(reqCF); mpiWait(reqOC); 
+                mpiWait(reqCB); mpiWait(reqDC);
+                mpiWait(reqCN); mpiWait(reqGC);
+            }
+            if(mpirank==3){
+                Isend(processor(6, reqDG), rho4[]);
+                Isend(processor(2, reqDC), rho5[]);
+                Isend(processor(14, reqDO), rho6[]);
+                Irecv(processor(15, reqPD), rhoB1[]);
+                Irecv(processor(0, reqAD), rhoB2[]);
+                Irecv(processor(7, reqHD), rhoB3[]);
+                mpiWait(reqDG); mpiWait(reqPD); 
+                mpiWait(reqDC); mpiWait(reqAD);
+                mpiWait(reqDO); mpiWait(reqHD);
+            }
+            if(mpirank==4){
+                Isend(processor(8, reqEI), rho4[]);
+                Isend(processor(7, reqEH), rho5[]);
+                Isend(processor(0, reqEA), rho6[]);
+                Irecv(processor(1, reqBE), rhoB1[]);
+                Irecv(processor(5, reqFE), rhoB2[]);
+                Irecv(processor(9, reqJE), rhoB3[]);
+                mpiWait(reqEI); mpiWait(reqBE); 
+                mpiWait(reqEH); mpiWait(reqFE);
+                mpiWait(reqEA); mpiWait(reqJE);
+            }
+            if(mpirank==5){
+                Isend(processor(9, reqFJ), rho4[]);
+                Isend(processor(4, reqFE), rho5[]);
+                Isend(processor(1, reqFB), rho6[]);
+                Irecv(processor(2, reqCF), rhoB1[]);
+                Irecv(processor(6, reqGF), rhoB2[]);
+                Irecv(processor(10, reqKF), rhoB3[]);
+                mpiWait(reqFJ); mpiWait(reqCF); 
+                mpiWait(reqFE); mpiWait(reqGF);
+                mpiWait(reqFB); mpiWait(reqKF);
+            }
+            if(mpirank==6){
+                Isend(processor(10, reqGK), rho4[]);
+                Isend(processor(5, reqGF), rho5[]);
+                Isend(processor(2, reqGC), rho6[]);
+                Irecv(processor(3, reqDG), rhoB1[]);
+                Irecv(processor(7, reqHG), rhoB2[]);
+                Irecv(processor(11, reqLG), rhoB3[]);
+                mpiWait(reqGK); mpiWait(reqDG); 
+                mpiWait(reqGF); mpiWait(reqHG);
+                mpiWait(reqGC); mpiWait(reqLG);
+            }
+            if(mpirank==7){
+                Isend(processor(11, reqHL), rho4[]);
+                Isend(processor(6, reqHG), rho5[]);
+                Isend(processor(3, reqHD), rho6[]);
+                Irecv(processor(0, reqAH), rhoB1[]);
+                Irecv(processor(4, reqEH), rhoB2[]);
+                Irecv(processor(8, reqIH), rhoB3[]);
+                mpiWait(reqHL); mpiWait(reqAH); 
+                mpiWait(reqHG); mpiWait(reqEH);
+                mpiWait(reqHD); mpiWait(reqIH);
+            }
+            if(mpirank==8){
+                Isend(processor(15, reqIP), rho4[]);
+                Isend(processor(11, reqIL), rho5[]);
+                Isend(processor(7, reqIH), rho6[]);
+                Irecv(processor(4, reqEI), rhoB1[]);
+                Irecv(processor(9, reqJI), rhoB2[]);
+                Irecv(processor(12, reqMI), rhoB3[]);
+                mpiWait(reqIP); mpiWait(reqEI); 
+                mpiWait(reqIL); mpiWait(reqJI);
+                mpiWait(reqIH); mpiWait(reqMI);
+            }
+            if(mpirank==9){
+                Isend(processor(12, reqJM), rho4[]);
+                Isend(processor(8, reqJI), rho5[]);
+                Isend(processor(4, reqJE), rho6[]);
+                Irecv(processor(5, reqFJ), rhoB1[]);
+                Irecv(processor(10, reqKJ), rhoB2[]);
+                Irecv(processor(13, reqNJ), rhoB3[]);
+                mpiWait(reqJM); mpiWait(reqFJ); 
+                mpiWait(reqJI); mpiWait(reqKJ);
+                mpiWait(reqJE); mpiWait(reqNJ);
+            }
+            if(mpirank==10){
+                Isend(processor(13, reqKN), rho4[]);
+                Isend(processor(9, reqKJ), rho5[]);
+                Isend(processor(5, reqKF), rho6[]);
+                Irecv(processor(6, reqGK), rhoB1[]);
+                Irecv(processor(11, reqLK), rhoB2[]);
+                Irecv(processor(14, reqOK), rhoB3[]);
+                mpiWait(reqKN); mpiWait(reqGK); 
+                mpiWait(reqKJ); mpiWait(reqLK);
+                mpiWait(reqKF); mpiWait(reqOK);
+            }
+            if(mpirank==11){
+                Isend(processor(14, reqLO), rho4[]);
+                Isend(processor(10, reqLK), rho5[]);
+                Isend(processor(6, reqLG), rho6[]);
+                Irecv(processor(7, reqHL), rhoB1[]);
+                Irecv(processor(8, reqIL), rhoB2[]);
+                Irecv(processor(15, reqPL), rhoB3[]);
+                mpiWait(reqLO); mpiWait(reqHL); 
+                mpiWait(reqLK); mpiWait(reqIL);
+                mpiWait(reqLG); mpiWait(reqPL);
+            }
+            if(mpirank==12){
+                Isend(processor(0, reqMA), rho4[]);
+                Isend(processor(15, reqMP), rho5[]);
+                Isend(processor(8, reqMI), rho6[]);
+                Irecv(processor(9, reqJM), rhoB1[]);
+                Irecv(processor(13, reqNM), rhoB2[]);
+                Irecv(processor(1, reqBM), rhoB3[]);
+                mpiWait(reqMA); mpiWait(reqJM); 
+                mpiWait(reqMP); mpiWait(reqNM);
+                mpiWait(reqMI); mpiWait(reqBM);
+            }
+            if(mpirank==13){
+                Isend(processor(1, reqNB), rho4[]);
+                Isend(processor(12, reqNM), rho5[]);
+                Isend(processor(9, reqNJ), rho6[]);
+                Irecv(processor(10, reqKN), rhoB1[]);
+                Irecv(processor(14, reqON), rhoB2[]);
+                Irecv(processor(2, reqCN), rhoB3[]);
+                mpiWait(reqNB); mpiWait(reqKN); 
+                mpiWait(reqNM); mpiWait(reqON);
+                mpiWait(reqNJ); mpiWait(reqCN);
+            }
+            if(mpirank==14){
+                Isend(processor(2, reqOC), rho4[]);
+                Isend(processor(13, reqON), rho5[]);
+                Isend(processor(10, reqOK), rho6[]);
+                Irecv(processor(11, reqLO), rhoB1[]);
+                Irecv(processor(15, reqPO), rhoB2[]);
+                Irecv(processor(3, reqDO), rhoB3[]);
+                mpiWait(reqOC); mpiWait(reqLO); 
+                mpiWait(reqON); mpiWait(reqPO);
+                mpiWait(reqOK); mpiWait(reqDO);
+            }
+            if(mpirank==15){
+                Isend(processor(3, reqPD), rho4[]);
+                Isend(processor(14, reqPO), rho5[]);
+                Isend(processor(11, reqPL), rho6[]);
+                Irecv(processor(8, reqIP), rhoB1[]);
+                Irecv(processor(12, reqMP), rhoB2[]);
+                Irecv(processor(0, reqAP), rhoB3[]);
+                mpiWait(reqPD); mpiWait(reqIP); 
+                mpiWait(reqPO); mpiWait(reqMP);
+                mpiWait(reqPL); mpiWait(reqAP);
+            }
+
+        // Ecad end fluxes
+            [xdotT1, xdotB1] = [(abs(x-y)<h*(nmax+0.01)?((y-x)/(mu0*(rhoT1+1)) + uT1):0), 
+                                (abs(y-x)<h*(nmax+0.01)?((x-y)/(mu0*(rhoB1+1)) + uB1):0)];  // for Kinetic 1
+            [xdotT2, xdotB2] = [(abs(x-y)<h*(nmax+0.01)?((y-x)/(mu0*(rhoT2+1)) + uT2):0), 
+                                (abs(y-x)<h*(nmax+0.01)?((x-y)/(mu0*(rhoB2+1)) + uB2):0)];  // for Kinetic 2
+            [xdotT3, xdotB3] = [(abs(x-y)<h*(nmax+0.01)?((y-x)/(mu0*(rhoT3+1)) + uT3):0), 
+                                (abs(y-x)<h*(nmax+0.01)?((x-y)/(mu0*(rhoB3+1)) + uB3):0)];  // for Kinetic 3
+        // Update nucleation
+        //    nuc1 = nuc*(rhoT1+1)*(rhoB1+1);
+        //    nuc2 = nuc*(rhoT2+1)*(rhoB2+1);
+        //    nuc3 = nuc*(rhoT3+1)*(rhoB3+1);
+
+      // 5.b.5 SOLVE LINKERS KINETIC PROBLEM
+        Kinetic1;
+        Kinetic2;
+        Kinetic3;
+
+    } // end fixed-point loop 
+  // 6. UPDATES
+    // Update preprevious flow (used for Adams)
+        uxpp[] = uxp[];
+    // Update previous rho 
+        rhop[] = rho[];   
+    // Update previous psis
+        psi1p[] = psi1[]; 
+        psi2p[] = psi2[]; 
+        psi3p[] = psi3[];
+
+}
+

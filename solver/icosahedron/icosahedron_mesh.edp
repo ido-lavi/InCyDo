@@ -1,0 +1,466 @@
+load "Curvature"
+load "msh3"
+include "getARGV.idp"
+
+verbosity=0;
+
+string dir = getARGV("-dir", "./data/icosahedron/run/"); // output dir (relative to repo root); override with -dir
+int bsave = getARGV("-bsave", 0);      // to save or not
+
+if(bsave==1){
+ cout << "Save directory: " << dir << endl;
+}
+
+// FACE SIZE 
+real r = getARGV("-r", 6);   // can set via -r, 6.0 is default.
+// SPACE DISCRETIZATION
+int Ni = getARGV("-Ni", 22); // initial discretization 
+int Nf = 4*Ni;               // number of elements on each face after refinement
+real h = r/Nf;               // element size on the faces
+
+if(bsave==1){                // output r, Nf, h (loaded to solver)
+    exec("mkdir -p "+dir);
+    { ofstream ff (dir+"face.txt") ;
+	    ff.fixed;
+		ff  << "r Nf h" << endl;
+		ff  <<r<<" "<<Nf<<" "<<h<< endl;
+	}
+}
+
+// MESHES
+mesh Th; // hexagon or pentagon computation domain for gel problem
+meshL ThL1, ThL2, ThL3, ThL4, ThL5, ThL6; // line meshes of the faces
+mesh Sh; // square computation domain for kinetic problem
+meshL ShLx, ShLy; // line meshes of the two square faces (for transfering data to hexagon faces and vise-versa)
+
+// VERTICES (hexagon or pentagon corners)
+real[int] XX(6), YY(6);
+real[int] xx(6), yy(6);
+
+// TANGENTS
+real[int] T1(2), T2(2), T3(2), T4(2), T5(2), T6(2);
+
+// STRUCTURED HEXAGON
+    mesh ThS =square(Ni,Ni,[r*x,r*y]); // start from a structured square mesh
+    plot(ThS,wait=1);
+    fespace VhSP0(ThS, P0);
+    VhSP0 tau;
+    tau = (x<y?0:1);                   // color subregions
+    plot(ThS,tau,wait=1,fill=1);
+    mesh Th1 = trunc(ThS, tau < 0.1);  // cut domain (top left triangle)
+    plot(Th1,wait=1);
+    Th1 = movemesh(Th1,[x,y-r]);       // translate down so the top corner is at the origin
+    // rotate and stretch to get equilateral triangle (with equilateral triangulation)
+    Th1 = movemesh(Th1,[cos(-pi+2*pi/3)*x-cos(-pi+pi/3)*y,sin(-pi+2*pi/3)*x-sin(-pi+pi/3)*y]); 
+    plot(Th1,wait=1);
+    // refine in layers toward bottom edge
+    //Th1 = splitmesh(Th1, 1 + (y<(0.8*sin(-pi+pi/3)*r)?3*(0.8*sin(-pi+pi/3)*r-y)/(0.2*sin(pi-pi/3)*r):0));
+    //Th1 = splitmesh(Th1, 1 + (y<((20./24)*sin(-pi+pi/3)*r)?1:0)+(y<((23./24)*sin(-pi+pi/3)*r)?2:0)); //example
+    Th1 = splitmesh(Th1, 1 + (y<((16/22)*sin(-pi+pi/3)*r)?1:0)+(y<((19./22)*sin(-pi+pi/3)*r)?1:0)+(y<((21./22)*sin(-pi+pi/3)*r)?1:0)); //refine in layers towards the bottom edge
+    Th1 = change(Th1, flabel = 2); // set face label to 2
+    plot(Th1,wait=1);
+    mesh Th2 = movemesh(Th1, [x*cos(pi/3)-y*sin(pi/3), x*sin(pi/3)+y*cos(pi/3)]); // pi/3 rotated copy
+    Th2 = change(Th2, flabel = 3); // set face label to 3
+    plot(Th1,Th2,wait=1);
+    mesh Th3 = movemesh(Th2, [x*cos(pi/3)-y*sin(pi/3), x*sin(pi/3)+y*cos(pi/3)]); // 2pi/3 rotated copy
+    Th3 = change(Th3, flabel = 4); // set face label to 4
+    plot(Th1,Th2,Th3,wait=1);
+    mesh Th4 = movemesh(Th3, [x*cos(pi/3)-y*sin(pi/3), x*sin(pi/3)+y*cos(pi/3)]); // pi rotated copy
+    Th4 = change(Th4, flabel = 5); // set face label to 5
+    plot(Th1,Th2,Th3,Th4,wait=1);
+    mesh Th5 = movemesh(Th4, [x*cos(pi/3)-y*sin(pi/3), x*sin(pi/3)+y*cos(pi/3)]); // 4pi/3 rotated copy
+    Th5 = change(Th5, flabel = 6); // set face label to 6
+    plot(Th1,Th2,Th3,Th4,Th5,wait=1);
+    mesh Th6 = movemesh(Th5, [x*cos(pi/3)-y*sin(pi/3), x*sin(pi/3)+y*cos(pi/3)]); // 5pi/3 rotated copy
+    Th6 = change(Th6, flabel = 1); // set face label to 1
+    plot(Th1,Th2,Th3,Th4,Th5,Th6,wait=1);
+    Th = Th1+Th2+Th3+Th4+Th5+Th6;  // join the triangle meshes to form the haxagon
+    Th = change(Th, rmInternalEdges=1); // remove interior edges
+    plot(Th, wait=1);
+// HEXAGON EDGES (LINE MESHES)
+    int[int] lab=[1];
+    real[int,int] b(3,1);
+    real length = extractborder(Th,lab,b);
+    plot(Th, [b(0,:),b(1,:)], wait=1);
+    ThL1 = segment(b.m-1,[b(0,0)+(b(0,b.m-1)-b(0,0))*x,b(1,0)+(b(1,b.m-1)-b(1,0))*x]); // Line 1 - CCW
+    plot(Th, ThL1, dim=2, wait=1);
+    lab=[2]; length = extractborder(Th,lab,b);
+    plot(Th, [b(0,:),b(1,:)], wait=1);
+    ThL2 = segment(b.m-1,[b(0,0)+(b(0,b.m-1)-b(0,0))*x,b(1,0)+(b(1,b.m-1)-b(1,0))*x]); // Line 2 - CCW
+    plot(Th, ThL2, dim=2, wait=1);
+    lab=[3]; length = extractborder(Th,lab,b);
+    plot(Th, [b(0,:),b(1,:)], wait=1);
+    ThL3 = segment(b.m-1,[b(0,0)+(b(0,b.m-1)-b(0,0))*x,b(1,0)+(b(1,b.m-1)-b(1,0))*x]); // Line 3 - CCW
+    plot(Th, ThL3, dim=2, wait=1);
+    lab=[4]; length = extractborder(Th,lab,b);
+    plot(Th, [b(0,:),b(1,:)], wait=1);
+    ThL4 = segment(b.m-1,[b(0,b.m-1)+(b(0,0)-b(0,b.m-1))*x,b(1,b.m-1)+(b(1,0)-b(1,b.m-1))*x]); // Line 4 - CW
+    plot(Th, ThL4, dim=2, wait=1);
+    lab=[5]; length = extractborder(Th,lab,b);
+    plot(Th, [b(0,:),b(1,:)], wait=1);
+    ThL5 = segment(b.m-1,[b(0,b.m-1)+(b(0,0)-b(0,b.m-1))*x,b(1,b.m-1)+(b(1,0)-b(1,b.m-1))*x]); // Line 5 - CW
+    plot(Th, ThL5, dim=2, wait=1);
+    lab=[6]; length = extractborder(Th,lab,b);
+    plot(Th, [b(0,:),b(1,:)], wait=1);
+    ThL6 = segment(b.m-1,[b(0,b.m-1)+(b(0,0)-b(0,b.m-1))*x,b(1,b.m-1)+(b(1,0)-b(1,b.m-1))*x]); // Line 6 - CW
+    plot(Th, ThL6, dim=2, wait=1);
+    cout << b.m-1 <<endl;
+    cout << ThL6.nt <<endl;
+    // CORNERS
+        for (int l=0; l<6; ++l){
+            XX[l] = r*cos(-pi+l*pi/3); 
+            YY[l] = r*sin(-pi+l*pi/3);
+        }
+    // TANGENTS
+        T1 = [cos(pi/3),-sin(pi/3)];
+        T2 = [1.0,0.0];
+        T3 = [cos(pi/3),sin(pi/3)];
+        T4 = -T1; T5 = -T2; T6 = -T3;
+    // SAVE HEXAGON + EDGES
+        if(bsave==1){
+        exec("mkdir -p "+dir+"Hmesh/");
+            { ofstream ff (dir+"Hmesh/XY.csv") ;
+                    ff.fixed;
+                for (int l=0; l<6; ++l){
+                ff << XX[l] <<"," <<YY[l]<< endl;
+                }
+            }
+            { ofstream ff (dir+"Hmesh/Tangents.txt") ;
+                ff.fixed;
+                ff << T1[0] <<" " <<T1[1]<< endl;
+                ff << T2[0] <<" " <<T2[1]<< endl;
+                ff << T3[0] <<" " <<T3[1]<< endl;
+                ff << T4[0] <<" " <<T4[1]<< endl;
+                ff << T5[0] <<" " <<T5[1]<< endl;
+                ff << T6[0] <<" " <<T6[1]<< endl;
+            }
+            { ofstream ff (dir+"Hmesh/Th.csv") ;
+                    ff.fixed;
+                    for ( int i=0;i< Th . nt ;i ++) {
+                    for ( int j =0; j <3; j ++)
+                        ff << Th [i][ j ].x<<"," <<Th [i][ j ].y<< endl ;//
+                    }
+            }
+            { ofstream ff (dir+"Hmesh/ThL1.csv") ;
+                    ff.fixed;
+                    for ( int i=0;i< ThL1 . nt ;i ++) {
+                        ff << ThL1 [i][ 0 ].x<<"," <<ThL1 [i][ 0 ].y<< endl ;//
+                    }
+                ff << ThL1 [ThL1.nt-1][ 1 ].x<<"," <<ThL1 [ThL1.nt-1][ 1 ].y<< endl ;
+            }
+            { ofstream ff (dir+"Hmesh/ThL2.csv") ;
+                    ff.fixed;
+                    for ( int i=0;i< ThL2 . nt ;i ++) {
+                        ff << ThL2 [i][ 0 ].x<<"," <<ThL2 [i][ 0 ].y<< endl ;//
+                    }
+                ff << ThL2 [ThL2.nt-1][ 1 ].x<<"," <<ThL2 [ThL2.nt-1][ 1 ].y<< endl ;
+            }
+            { ofstream ff (dir+"Hmesh/ThL3.csv") ;
+                    ff.fixed;
+                    for ( int i=0;i< ThL3 . nt ;i ++) {
+                        ff << ThL3 [i][ 0 ].x<<"," <<ThL3 [i][ 0 ].y<< endl ;//
+                    }
+                ff << ThL3 [ThL3.nt-1][ 1 ].x<<"," <<ThL3 [ThL3.nt-1][ 1 ].y<< endl ;
+            }
+            { ofstream ff (dir+"Hmesh/ThL4.csv") ;
+                    ff.fixed;
+                    for ( int i=0;i< ThL4 . nt ;i ++) {
+                        ff << ThL4 [i][ 0 ].x<<"," <<ThL4 [i][ 0 ].y<< endl ;//
+                    }
+                ff << ThL4 [ThL4.nt-1][ 1 ].x<<"," <<ThL4 [ThL4.nt-1][ 1 ].y<< endl ;
+            }
+            { ofstream ff (dir+"Hmesh/ThL5.csv") ;
+                    ff.fixed;
+                    for ( int i=0;i< ThL5 . nt ;i ++) {
+                        ff << ThL5 [i][ 0 ].x<<"," <<ThL5 [i][ 0 ].y<< endl ;//
+                    }
+                ff << ThL5 [ThL5.nt-1][ 1 ].x<<"," <<ThL5 [ThL5.nt-1][ 1 ].y<< endl ;
+            }
+            { ofstream ff (dir+"Hmesh/ThL6.csv") ;
+                    ff.fixed;
+                    for ( int i=0;i< ThL6 . nt ;i ++) {
+                        ff << ThL6 [i][ 0 ].x<<"," <<ThL6 [i][ 0 ].y<< endl ;//
+                    }
+                ff << ThL6 [ThL6.nt-1][ 1 ].x<<"," <<ThL6 [ThL6.nt-1][ 1 ].y<< endl ;
+            }
+            // FOR RELOADING AND CONTINUING
+            savemesh(Th,dir+"Hmesh/Th.msh");
+            savemesh(ThL1,dir+"Hmesh/ThL1.mesh");
+            savemesh(ThL2,dir+"Hmesh/ThL2.mesh");
+            savemesh(ThL3,dir+"Hmesh/ThL3.mesh");
+            savemesh(ThL4,dir+"Hmesh/ThL4.mesh");
+            savemesh(ThL5,dir+"Hmesh/ThL5.mesh");
+            savemesh(ThL6,dir+"Hmesh/ThL6.mesh");
+        }
+
+
+// UPRIGHT PENTAGON
+    //Th1 = movemesh(Th1,[sqrt((5.-sqrt(5.))/2.)*x,((sqrt(3.)+sqrt(15.))/6.)*y]);
+    Th1 = movemesh(Th1,[x, sqrt((5+sqrt(5))/10)*(sqrt(3)+sqrt(15))*y/6]);
+    Th1 = change(Th1, flabel = 2);
+    plot(Th1,wait=1);
+    Th2 = movemesh(Th1, [x*cos(2*pi/5)-y*sin(2*pi/5), x*sin(2*pi/5)+y*cos(2*pi/5)]);
+    Th2 = change(Th2, flabel = 3);
+    plot(Th1,Th2,wait=1);
+    Th3 = movemesh(Th2, [x*cos(2*pi/5)-y*sin(2*pi/5), x*sin(2*pi/5)+y*cos(2*pi/5)]);
+    Th3 = change(Th3, flabel = 4);
+    plot(Th1,Th2,Th3,wait=1);
+    Th4 = movemesh(Th3, [x*cos(2*pi/5)-y*sin(2*pi/5), x*sin(2*pi/5)+y*cos(2*pi/5)]);
+    Th4 = change(Th4, flabel = 5);
+    plot(Th1,Th2,Th3,Th4,wait=1);
+    Th5 = movemesh(Th4, [x*cos(2*pi/5)-y*sin(2*pi/5), x*sin(2*pi/5)+y*cos(2*pi/5)]);
+    Th5 = change(Th5, flabel = 1);
+    plot(Th1,Th2,Th3,Th4,Th5,wait=1);
+    Th = Th1+Th2+Th3+Th4+Th5;
+    Th = change(Th, rmInternalEdges=1);
+    plot(Th, wait=1);
+// UPRIGHT PENTAGON EDGES
+    lab=[1]; length = extractborder(Th,lab,b);
+    plot(Th, [b(0,:),b(1,:)], wait=1);
+    ThL1 = segment(b.m-1,[b(0,0)+(b(0,b.m-1)-b(0,0))*x,b(1,0)+(b(1,b.m-1)-b(1,0))*x]); // Line 1 - CCw
+    plot(Th, ThL1, dim=2, wait=1);
+    lab=[2]; length = extractborder(Th,lab,b);
+    plot(Th, [b(0,:),b(1,:)], wait=1);
+    ThL2 = segment(b.m-1,[b(0,0)+(b(0,b.m-1)-b(0,0))*x,b(1,0)+(b(1,b.m-1)-b(1,0))*x]); // Line 2 - CCW
+    plot(Th, ThL2, dim=2, wait=1);
+    lab=[3]; length = extractborder(Th,lab,b);
+    plot(Th, [b(0,:),b(1,:)], wait=1);
+    ThL3 = segment(b.m-1,[b(0,0)+(b(0,b.m-1)-b(0,0))*x,b(1,0)+(b(1,b.m-1)-b(1,0))*x]); // Line 3 - CCW
+    plot(Th, ThL3, dim=2, wait=1);
+    lab=[4]; length = extractborder(Th,lab,b);
+    plot(Th, [b(0,:),b(1,:)], wait=1);
+    ThL4 = segment(b.m-1,[b(0,b.m-1)+(b(0,0)-b(0,b.m-1))*x,b(1,b.m-1)+(b(1,0)-b(1,b.m-1))*x]); // Line 4 - CW
+    plot(Th, ThL4, dim=2, wait=1);
+    lab=[5]; length = extractborder(Th,lab,b);
+    plot(Th, [b(0,:),b(1,:)], wait=1);
+    ThL5 = segment(b.m-1,[b(0,b.m-1)+(b(0,0)-b(0,b.m-1))*x,b(1,b.m-1)+(b(1,0)-b(1,b.m-1))*x]); // Line 5 - CW
+    plot(Th, ThL5, dim=2, wait=1);
+    cout << b.m-1 <<endl;
+    cout << ThL6.nt <<endl;
+    // CORNERS
+        real R = sqrt(50+10*sqrt(5))*r/10;
+        for (int l=0; l<6; ++l){
+            XX[l] = R*cos(-11*pi/10+l*pi*2/5);
+            YY[l] = R*sin(-11*pi/10+l*pi*2/5);
+        }
+        //plot([XX, YY],[xx,yy],wait=1);
+    // TANGENTS
+        T1 = [(XX[1]-XX[0])/r,(YY[1]-YY[0])/r];
+        T2 = [(XX[2]-XX[1])/r,(YY[2]-YY[1])/r];
+        T3 = [(XX[3]-XX[2])/r,(YY[3]-YY[2])/r];
+        T4 = [(XX[4]-XX[3])/r,(YY[4]-YY[3])/r];
+        T5 = [(XX[0]-XX[4])/r,(YY[0]-YY[4])/r];
+    // SAVE UPRIGHT PENTAGON + EDGES
+        if(bsave==1){
+        exec("mkdir -p "+dir+"UPmesh/");
+            { ofstream ff (dir+"UPmesh/XY.csv") ;
+                    ff.fixed;
+                for (int l=0; l<6; ++l){
+                ff << XX[l] <<"," <<YY[l]<< endl;
+                }
+            }
+            { ofstream ff (dir+"UPmesh/Tangents.txt") ;
+                ff.fixed;
+                ff << T1[0] <<" " <<T1[1]<< endl;
+                ff << T2[0] <<" " <<T2[1]<< endl;
+                ff << T3[0] <<" " <<T3[1]<< endl;
+                ff << T4[0] <<" " <<T4[1]<< endl;
+                ff << T5[0] <<" " <<T5[1]<< endl;
+            }
+            { ofstream ff (dir+"UPmesh/Th.csv") ;
+                    ff.fixed;
+                    for ( int i=0;i< Th . nt ;i ++) {
+                    for ( int j =0; j <3; j ++)
+                        ff << Th [i][ j ].x<<"," <<Th [i][ j ].y<< endl ;//
+                    }
+            }
+            { ofstream ff (dir+"UPmesh/ThL1.csv") ;
+                    ff.fixed;
+                    for ( int i=0;i< ThL1 . nt ;i ++) {
+                        ff << ThL1 [i][ 0 ].x<<"," <<ThL1 [i][ 0 ].y<< endl ;//
+                    }
+                ff << ThL1 [ThL1.nt-1][ 1 ].x<<"," <<ThL1 [ThL1.nt-1][ 1 ].y<< endl ;
+            }
+            { ofstream ff (dir+"UPmesh/ThL2.csv") ;
+                    ff.fixed;
+                    for ( int i=0;i< ThL2 . nt ;i ++) {
+                        ff << ThL2 [i][ 0 ].x<<"," <<ThL2 [i][ 0 ].y<< endl ;//
+                    }
+                ff << ThL2 [ThL2.nt-1][ 1 ].x<<"," <<ThL2 [ThL2.nt-1][ 1 ].y<< endl ;
+            }
+            { ofstream ff (dir+"UPmesh/ThL3.csv") ;
+                    ff.fixed;
+                    for ( int i=0;i< ThL3 . nt ;i ++) {
+                        ff << ThL3 [i][ 0 ].x<<"," <<ThL3 [i][ 0 ].y<< endl ;//
+                    }
+                ff << ThL3 [ThL3.nt-1][ 1 ].x<<"," <<ThL3 [ThL3.nt-1][ 1 ].y<< endl ;
+            }
+            { ofstream ff (dir+"UPmesh/ThL4.csv") ;
+                    ff.fixed;
+                    for ( int i=0;i< ThL4 . nt ;i ++) {
+                        ff << ThL4 [i][ 0 ].x<<"," <<ThL4 [i][ 0 ].y<< endl ;//
+                    }
+                ff << ThL4 [ThL4.nt-1][ 1 ].x<<"," <<ThL4 [ThL4.nt-1][ 1 ].y<< endl ;
+            }
+            { ofstream ff (dir+"UPmesh/ThL5.csv") ;
+                    ff.fixed;
+                    for ( int i=0;i< ThL5 . nt ;i ++) {
+                        ff << ThL5 [i][ 0 ].x<<"," <<ThL5 [i][ 0 ].y<< endl ;//
+                    }
+                ff << ThL5 [ThL5.nt-1][ 1 ].x<<"," <<ThL5 [ThL5.nt-1][ 1 ].y<< endl ;
+            }
+            // FOR RELOADING AND CONTINUING
+            savemesh(Th,dir+"UPmesh/Th.msh");
+            savemesh(ThL1,dir+"UPmesh/ThL1.mesh");
+            savemesh(ThL2,dir+"UPmesh/ThL2.mesh");
+            savemesh(ThL3,dir+"UPmesh/ThL3.mesh");
+            savemesh(ThL4,dir+"UPmesh/ThL4.mesh");
+            savemesh(ThL5,dir+"UPmesh/ThL5.mesh");
+        }
+
+
+// DOWNRIGHT PENTAGON
+    Th = movemesh(Th, [x*cos(pi/5)-y*sin(pi/5), x*sin(pi/5)+y*cos(pi/5)]);
+    plot(Th, wait=1);
+// DOWNRIGHT PENTAGON EDGES
+    lab=[1]; length = extractborder(Th,lab,b);
+    plot(Th, [b(0,:),b(1,:)], wait=1);
+    ThL1 = segment(b.m-1,[b(0,0)+(b(0,b.m-1)-b(0,0))*x,b(1,0)+(b(1,b.m-1)-b(1,0))*x]); // Line 1 - CCw
+    plot(Th, ThL1, dim=2, wait=1);
+    lab=[2]; length = extractborder(Th,lab,b);
+    plot(Th, [b(0,:),b(1,:)], wait=1);
+    ThL2 = segment(b.m-1,[b(0,0)+(b(0,b.m-1)-b(0,0))*x,b(1,0)+(b(1,b.m-1)-b(1,0))*x]); // Line 2 - CCW
+    plot(Th, ThL2, dim=2, wait=1);
+    lab=[3]; length = extractborder(Th,lab,b);
+    plot(Th, [b(0,:),b(1,:)], wait=1);
+    ThL3 = segment(b.m-1,[b(0,b.m-1)+(b(0,0)-b(0,b.m-1))*x,b(1,b.m-1)+(b(1,0)-b(1,b.m-1))*x]); // Line 3 - CW
+    plot(Th, ThL3, dim=2, wait=1);
+    lab=[4]; length = extractborder(Th,lab,b);
+    plot(Th, [b(0,:),b(1,:)], wait=1);
+    ThL4 = segment(b.m-1,[b(0,b.m-1)+(b(0,0)-b(0,b.m-1))*x,b(1,b.m-1)+(b(1,0)-b(1,b.m-1))*x]); // Line 4 - CW
+    plot(Th, ThL4, dim=2, wait=1);
+    lab=[5]; length = extractborder(Th,lab,b);
+    plot(Th, [b(0,:),b(1,:)], wait=1);
+    ThL5 = segment(b.m-1,[b(0,b.m-1)+(b(0,0)-b(0,b.m-1))*x,b(1,b.m-1)+(b(1,0)-b(1,b.m-1))*x]); // Line 5 - CW
+    plot(Th, ThL5, dim=2, wait=1);
+    cout << b.m-1 <<endl;
+    cout << ThL6.nt <<endl;
+    // CORNERS 
+        for (int l=0; l<6; ++l){
+            XX[l] = R*cos(-9*pi/10+l*pi*2/5); 
+            YY[l] = R*sin(-9*pi/10+l*pi*2/5); 
+        }
+        //plot([XX, YY],[xx,yy],wait=1);
+    // TANGENTS
+        T1 = [(XX[1]-XX[0])/r,(YY[1]-YY[0])/r];
+        T2 = [(XX[2]-XX[1])/r,(YY[2]-YY[1])/r];
+        T3 = [(XX[3]-XX[2])/r,(YY[3]-YY[2])/r];
+        T4 = [(XX[4]-XX[3])/r,(YY[4]-YY[3])/r];
+        T5 = [(XX[0]-XX[4])/r,(YY[0]-YY[4])/r];
+    // SAVE DOWNRIGHT PENTAGON + EDGES
+        if(bsave==1){
+        exec("mkdir -p "+dir+"DPmesh/");
+            { ofstream ff (dir+"DPmesh/XY.csv") ;
+                ff.fixed;
+                for (int l=0; l<6; ++l){
+                ff << XX[l] <<"," <<YY[l]<< endl;
+                }
+            }
+            { ofstream ff (dir+"DPmesh/Tangents.txt") ;
+                ff.fixed;
+                ff << T1[0] <<" " <<T1[1]<< endl;
+                ff << T2[0] <<" " <<T2[1]<< endl;
+                ff << T3[0] <<" " <<T3[1]<< endl;
+                ff << T4[0] <<" " <<T4[1]<< endl;
+                ff << T5[0] <<" " <<T5[1]<< endl;
+            }
+            { ofstream ff (dir+"DPmesh/Th.csv") ;
+                    ff.fixed;
+                    for ( int i=0;i< Th . nt ;i ++) {
+                    for ( int j =0; j <3; j ++)
+                        ff << Th [i][ j ].x<<"," <<Th [i][ j ].y<< endl ;//
+                    }
+            }
+            { ofstream ff (dir+"DPmesh/ThL1.csv") ;
+                    ff.fixed;
+                    for ( int i=0;i< ThL1 . nt ;i ++) {
+                        ff << ThL1 [i][ 0 ].x<<"," <<ThL1 [i][ 0 ].y<< endl ;//
+                    }
+                ff << ThL1 [ThL1.nt-1][ 1 ].x<<"," <<ThL1 [ThL1.nt-1][ 1 ].y<< endl ;
+            }
+            { ofstream ff (dir+"DPmesh/ThL2.csv") ;
+                    ff.fixed;
+                    for ( int i=0;i< ThL2 . nt ;i ++) {
+                        ff << ThL2 [i][ 0 ].x<<"," <<ThL2 [i][ 0 ].y<< endl ;//
+                    }
+                ff << ThL2 [ThL2.nt-1][ 1 ].x<<"," <<ThL2 [ThL2.nt-1][ 1 ].y<< endl ;
+            }
+            { ofstream ff (dir+"DPmesh/ThL3.csv") ;
+                    ff.fixed;
+                    for ( int i=0;i< ThL3 . nt ;i ++) {
+                        ff << ThL3 [i][ 0 ].x<<"," <<ThL3 [i][ 0 ].y<< endl ;//
+                    }
+                ff << ThL3 [ThL3.nt-1][ 1 ].x<<"," <<ThL3 [ThL3.nt-1][ 1 ].y<< endl ;
+            }
+            { ofstream ff (dir+"DPmesh/ThL4.csv") ;
+                    ff.fixed;
+                    for ( int i=0;i< ThL4 . nt ;i ++) {
+                        ff << ThL4 [i][ 0 ].x<<"," <<ThL4 [i][ 0 ].y<< endl ;//
+                    }
+                ff << ThL4 [ThL4.nt-1][ 1 ].x<<"," <<ThL4 [ThL4.nt-1][ 1 ].y<< endl ;
+            }
+            { ofstream ff (dir+"DPmesh/ThL5.csv") ;
+                    ff.fixed;
+                    for ( int i=0;i< ThL5 . nt ;i ++) {
+                        ff << ThL5 [i][ 0 ].x<<"," <<ThL5 [i][ 0 ].y<< endl ;//
+                    }
+                ff << ThL5 [ThL5.nt-1][ 1 ].x<<"," <<ThL5 [ThL5.nt-1][ 1 ].y<< endl ;
+            }
+            // FOR RELOADING AND CONTINUING
+            savemesh(Th,dir+"DPmesh/Th.msh");
+            savemesh(ThL1,dir+"DPmesh/ThL1.mesh");
+            savemesh(ThL2,dir+"DPmesh/ThL2.mesh");
+            savemesh(ThL3,dir+"DPmesh/ThL3.mesh");
+            savemesh(ThL4,dir+"DPmesh/ThL4.mesh");
+            savemesh(ThL5,dir+"DPmesh/ThL5.mesh");
+        }
+
+
+// KINETIC SQUARE MESH
+    // BULK
+        Nf = b.m-1;
+        Sh = square(Nf,Nf,[r*x,r*y]);
+        plot(Sh,wait=1,dim=2);
+    // EDGES
+        ShLx = segment(Nf,[r*x,0]); // x axis
+        ShLy = segment(Nf,[0,r*x]); // y axis
+        plot(ShLx,ShLy,wait=1,dim=2);
+    // SAVE
+        if(bsave==1){
+            exec("mkdir -p "+dir+"Smesh/");
+            { ofstream ff (dir+"Smesh/Sh.csv") ;
+                ff.fixed;
+                for ( int i=0;i< Sh . nt ;i ++) {
+                for ( int j =0; j <3; j ++)
+                    ff << Sh [i][ j ].x<<"," <<Sh [i][ j ].y<< endl ;//
+                }
+            }
+            { ofstream ff (dir+"Smesh/ShLx.csv") ;
+                ff.fixed;
+                for ( int i=0;i< ShLx . nt ;i ++) {
+                    ff << ShLx [i][ 0 ].x<<"," <<ShLx [i][ 0 ].y<< endl ;//
+                }
+                ff << ShLx [ShLx.nt-1][ 1 ].x<<"," <<ShLx [ShLx.nt-1][ 1 ].y<< endl ;
+            }
+            { ofstream ff (dir+"Smesh/ShLy.csv") ;
+                ff.fixed;
+                for ( int i=0;i< ShLy . nt ;i ++) {
+                    ff << ShLy [i][ 0 ].x<<"," <<ShLy [i][ 0 ].y<< endl ;//
+                }
+                ff << ShLy [ShLy.nt-1][ 1 ].x<<"," <<ShLy [ShLy.nt-1][ 1 ].y<< endl ;
+            }
+            // FOR RELOADING AND CONTINUING
+            savemesh(Sh,dir+"Smesh/Sh.msh");
+            savemesh(ShLx,dir+"Smesh/ShLx.mesh");
+            savemesh(ShLy,dir+"Smesh/ShLy.mesh");
+        }

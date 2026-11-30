@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite both the software and the paper it accompanies."
+title: "InCyDo: Interacting Cytoskeletal Domains"
+abstract: >-
+  Reproducibility code (FreeFem++ solvers and post-processing) for the paper
+  "Collective Multicellular Patterns Arising from Cadherin-Linked Cytoskeletal Domains".
+type: software
+authors:
+  - family-names: Du
+    given-names: XinXin
+  - family-names: Lavi
+    given-names: Ido
+  - family-names: Shelley
+    given-names: Michael J.
+license: MIT
+repository-code: "https://github.com/ido-lavi/InCyDo"
+preferred-citation:
+  type: article
+  title: "Collective Multicellular Patterns Arising from Cadherin-Linked Cytoskeletal Domains"
+  authors:
+    - family-names: Du
+      given-names: XinXin
+    - family-names: Lavi
+      given-names: Ido
+    - family-names: Shelley
+      given-names: Michael J.
+  journal: "PRX Life"
+  year: 2026
+  doi: "10.1103/cmch-sy3s"
